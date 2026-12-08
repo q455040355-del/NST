@@ -3722,6 +3722,9 @@ fn advance_anim(state: &mut State) {
     if state.tab == 2 {
         if let Some(embed) = state.history.as_mut() {
             embed.pump();
+            if embed.tick(dt as f64) {
+                busy = true;
+            }
             if embed.is_loading() {
                 busy = true;
             }
@@ -4284,6 +4287,8 @@ unsafe extern "system" fn dialog_proc(
                         return 0;
                     }
                     if embed.click(ex, ey) {
+                        // 换区间/来源有柱形动画，得让动画线程跑起来
+                        start_anim(state.hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }

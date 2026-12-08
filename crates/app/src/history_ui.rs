@@ -630,7 +630,6 @@ impl Embed {
                 }
                 save_prefs(self.state.range, self.state.sources);
                 recalc(&mut self.state);
-                settle(&mut self.state);
                 return true;
             }
         }
@@ -640,12 +639,26 @@ impl Embed {
                     self.state.range = index;
                     save_prefs(self.state.range, self.state.sources);
                     recalc(&mut self.state);
-                    settle(&mut self.state);
                 }
                 return true;
             }
         }
         false
+    }
+
+    /// 推进一帧动画（柱子从旧值长到新值）。返回是否还在动。
+    pub fn tick(&mut self, dt: f64) -> bool {
+        if !self.state.animating {
+            return false;
+        }
+        let dt = dt.clamp(0.0, MAX_STEP);
+        self.state.animation_elapsed += dt;
+        self.state.spring.step(1.0, dt);
+        if self.state.animation_elapsed >= SPRING_MAX_DURATION || self.state.spring.settled(1.0) {
+            settle(&mut self.state);
+            return false;
+        }
+        true
     }
 
     /// 数据还在加载？
@@ -2765,11 +2778,11 @@ unsafe fn draw_table(p: &Painter, state: &mut State, l: &Layout) {
     let track_top = list_top;
     let track_bottom = (l.table_bottom - p.s(10.0)).max(track_top + 1);
     let track_h = (track_bottom - track_top).max(1);
+    let mut bar: Option<TableBar> = None;
     if max_scroll > 0 {
-        let track_w = p.s(4.0);
-        let bar = TableBar {
+        let base = TableBar {
             x: p.width - l.pad - p.s(11.0),
-            track_w,
+            track_w: p.s(4.0),
             top: track_top,
             bottom: track_bottom,
             thumb_h: ((track_h as f32 * available as f32 / rows.len().max(1) as f32).round() as i32)
@@ -2777,34 +2790,12 @@ unsafe fn draw_table(p: &Painter, state: &mut State, l: &Layout) {
             travel: 0,
             max_scroll,
         };
-        let bar = TableBar {
-            travel: (track_h - bar.thumb_h).max(0),
-            ..bar
+        let filled = TableBar {
+            travel: (track_h - base.thumb_h).max(0),
+            ..base
         };
-        state.table_bar = Some(bar);
-
-        let active = if state.table_drag { p.ui.text2 } else { p.ui.text3 };
-        // 轨道
-        p.round(
-            bar.x,
-            bar.top,
-            bar.x + track_w,
-            bar.bottom,
-            track_w,
-            p.ui.row_tint,
-            p.ui.row_tint,
-        );
-        // 滑块
-        let thumb_top = bar.thumb_top(state.scroll);
-        p.round(
-            bar.x,
-            thumb_top,
-            bar.x + track_w,
-            thumb_top + bar.thumb_h,
-            track_w,
-            active,
-            active,
-        );
+        state.table_bar = Some(filled);
+        bar = Some(filled);
     } else {
         state.table_bar = None;
     }
@@ -2885,6 +2876,30 @@ unsafe fn draw_table(p: &Painter, state: &mut State, l: &Layout) {
         );
 
         y += row_height;
+    }
+    // 滚动条画在最后：表格的隔行底色会盖住它，不放在最后就会被切得一段一段
+    if let Some(bar) = bar {
+        let track_w = bar.track_w;
+        let active = if state.table_drag { p.ui.text2 } else { p.ui.text3 };
+        p.round(
+            bar.x,
+            bar.top,
+            bar.x + track_w,
+            bar.bottom,
+            track_w,
+            p.ui.row_tint,
+            p.ui.row_tint,
+        );
+        let thumb_top = bar.thumb_top(state.scroll);
+        p.round(
+            bar.x,
+            thumb_top,
+            bar.x + track_w,
+            thumb_top + bar.thumb_h,
+            track_w,
+            active,
+            active,
+        );
     }
 }
 
