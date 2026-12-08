@@ -885,7 +885,7 @@ unsafe fn chrome(p: &Painter, snap: &Snapshot, page: usize, recording: bool, toa
             .map(|beat| snap_elapsed_secs(beat) / 60)
             .unwrap_or(0);
         (
-            format!("采集可能已停止 · 最后心跳 {mins} 分钟前 · 试试重开「记录活动统计」"),
+            format!("采集可能已停止 · 最后心跳 {mins} 分钟前 · 回设置里关掉再打开「活动统计」开关"),
             pal.ink,
         )
     } else {
@@ -1849,7 +1849,7 @@ pub fn paint(
                 empty_state(
                     &p,
                     "今天还没有记录",
-                    "在托盘菜单里打开「记录活动统计」，第一个按键就会被记下来。",
+                    "到设置页脚打开「活动统计」开关，第一个按键就会被记下来。",
                     "数据存在 %LOCALAPPDATA%\\NetSpeedTaskbar\\stats.db，只在本机",
                 );
                 return;
