@@ -591,9 +591,16 @@ impl Embed {
     }
 
     /// 画进宿主的 DC（坐标从 0,0 开始，尺寸自己知道）
-    pub unsafe fn paint(&mut self, dc: HDC, width: i32, height: i32, scale: f32) {
+    /// 画进宿主的 DC。返回这次真正变动的矩形（缓存坐标），宿主可以只贴这一块。
+    pub unsafe fn paint(
+        &mut self,
+        dc: HDC,
+        width: i32,
+        height: i32,
+        scale: f32,
+    ) -> Option<(i32, i32, i32, i32)> {
         if width <= 0 || height <= 0 {
-            return;
+            return None;
         }
         if self.size != (width, height) || (self.scale - scale).abs() > 0.001 {
             self.size = (width, height);
@@ -605,7 +612,7 @@ impl Embed {
         // 整页画进自己的缓存位图：动画帧只重画图表那一块，不然每帧都要重排文字和卡片，
         // 60fps 根本跟不上（这就是之前卡顿的原因）
         let Some(cache) = back_buffer(width, height) else {
-            return;
+            return None;
         };
         let mut ui = crate::theme::ui();
         ui.bg = ui.surface;
@@ -617,37 +624,75 @@ impl Embed {
             scale,
             aa: crate::aa::Canvas::new(cache),
         };
+
         let tracing = std::env::var("NST_TIMING").is_ok();
         let t0 = std::time::Instant::now();
         let full = self.cache_dirty;
-        if self.cache_dirty {
+        let dirty = if self.cache_dirty {
             draw_all(&p, &mut self.state);
             self.cache_dirty = false;
             self.chart_dirty = false;
+            (0, 0, width, height)
         } else if self.chart_dirty || self.state.animating {
             draw_chart(&p, &mut self.state);
             self.chart_dirty = false;
+            let r = self.state.chart_rect;
+            (r.left, r.top, r.right, r.bottom)
+        } else {
+            return None;
+        };
+
+        // 只贴变动的这一块
+        let w = (dirty.2 - dirty.0).max(0);
+        let h = (dirty.3 - dirty.1).max(0);
+        if w > 0 && h > 0 {
+            BitBlt(dc, dirty.0, dirty.1, w, h, cache, dirty.0, dirty.1, SRCCOPY);
         }
-        BitBlt(dc, 0, 0, width, height, cache, 0, 0, SRCCOPY);
+
         if tracing {
             PAINT_LOG.with(|cell| {
                 let n = cell.get();
                 cell.set(n + 1);
                 if n < 40 {
                     crate::debug_log(&format!(
-                        "embed paint#{n} {}us full={full} anim={} h0={:.0} t={:.2} el={:.2}",
+                        "embed paint#{n} {}us full={full} rect={:?}",
                         t0.elapsed().as_micros(),
-                        self.state.animating,
-                        self.state.now_heights.first().copied().unwrap_or(0.0),
-                        self.state.spring.value,
-                        self.state.animation_elapsed
+                        (w, h)
                     ));
                 }
             });
         }
+        Some(dirty)
     }
 
-    /// 预览用：直接换区间（模拟点药丸），用来量动画帧的开销
+    /// 预览/自检用：明细表滚动条的命中区
+    pub fn bar_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        self.state.table_bar.map(|bar| {
+            let hit = bar.hit(self.scale);
+            (hit.left, hit.top, hit.right, hit.bottom)
+        })
+    }
+
+    /// 预览/自检用：当前滚动行数
+    pub fn scroll_rows(&self) -> usize {
+        self.state.scroll
+    }
+
+    /// 预览/自检用：当前区间
+    pub fn range(&self) -> usize {
+        self.state.range
+    }
+
+    /// 预览/自检用：区间药丸的矩形
+    pub fn pills(&self) -> Vec<(i32, i32, i32, i32)> {
+        self.state
+            .pill_rects
+            .iter()
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .collect()
+    }
+
+    /// 预览/自检用：直接换区间（模拟点药丸），用来量动画帧的开销
     pub fn click_range(&mut self, index: usize) {
         if self.state.range == index {
             return;
@@ -749,9 +794,9 @@ impl Embed {
         true
     }
 
-    /// 需要定时器继续跑吗（动画中或数据还在加载）
-    pub fn needs_timer(&self) -> bool {
-        self.state.animating || !self.done
+    /// 整页要重画吗（数据/区间变了）
+    pub fn needs_full(&self) -> bool {
+        self.cache_dirty
     }
 
     /// 数据还在加载？
@@ -2867,6 +2912,17 @@ unsafe fn draw_table(p: &Painter, state: &mut State, l: &Layout) {
     }
 
     let rows: Vec<&DailyRow> = state.days.iter().rev().filter(|day| day.requests > 0).collect();
+    if std::env::var("NST_TIMING").is_ok() {
+        crate::debug_log(&format!(
+            "table rows={} available={} table_top={} table_bottom={} w={} h={}",
+            rows.len(),
+            available,
+            l.table_top,
+            l.table_bottom,
+            p.width,
+            p.height
+        ));
+    }
 
     // 滚动条几何（内容放得下就不画）：明细表右侧，和设置窗一个手感
     let track_top = list_top;

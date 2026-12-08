@@ -506,6 +506,10 @@ struct State {
     stats: Option<Box<crate::stats_ui::Panel>>,
     /// 用量历史面板（同理，切过去才加载）
     history: Option<Box<crate::history_ui::Embed>>,
+    /// 用量历史整页要重画（切标签、数据/区间变了、窗口尺寸变了）
+    hist_full: bool,
+    /// 当前定时器间隔（0 = 没开），用来避免每帧重设
+    timer_ms: i32,
     /// 标签切换动效：0 = 刚切到，1 = 到位
     tab_anim: f32,
     /// 切换方向：+1 往右滑，-1 往左滑
@@ -1061,7 +1065,7 @@ unsafe fn draw_stats_panel(dc: HDC, state: &mut State, client: RECT) {
 ///
 /// 它自己那套版式顶部有一行标题和关闭/最小化按钮——嵌进来以后这些由设置窗负责，
 /// 所以把顶部 56px 推到裁剪区外面，剩下的范围药丸、图表、明细表照原样画。
-unsafe fn draw_history_panel(dc: HDC, state: &mut State, client: RECT) {
+unsafe fn draw_history_panel(dc: HDC, state: &mut State, client: RECT) -> Option<RECT> {
     let header = (64.0 * state.scale).round() as i32;
     let top_gap = (56.0 * state.scale).round() as i32;
     // 右边和底下留 10px：滚动条和表格最后一行不至于贴着卡片边缘被切掉
@@ -1070,25 +1074,34 @@ unsafe fn draw_history_panel(dc: HDC, state: &mut State, client: RECT) {
     let height = client.bottom - header + top_gap - margin;
     let slide = ((1.0 - state.tab_anim) * 36.0 * state.tab_dir * state.scale).round() as i32;
 
-    // 先刷底色，滑入时不会露出上一页
-    let brush = CreateSolidBrush(crate::theme::ui().surface);
-    let rect = RECT {
-        left: 0,
-        top: header,
-        right: client.right,
-        bottom: client.bottom,
-    };
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush as *mut _);
+    // 整页重画时刷底色（滑入时不会露出上一页）；局部重画时整块都会被覆盖，省掉
+    if state.hist_full {
+        let brush = CreateSolidBrush(crate::theme::ui().surface);
+        let rect = RECT {
+            left: 0,
+            top: header,
+            right: client.right,
+            bottom: client.bottom,
+        };
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush as *mut _);
+    }
 
     let Some(embed) = state.history.as_mut() else {
-        return;
+        return None;
     };
     let saved = SaveDC(dc);
     IntersectClipRect(dc, 0, header, client.right, client.bottom);
     SetViewportOrgEx(dc, slide, header - top_gap, std::ptr::null_mut());
-    embed.paint(dc, width, height, state.scale);
+    let dirty = embed.paint(dc, width, height, state.scale);
     RestoreDC(dc, saved);
+
+    dirty.map(|(l, t, r, b)| RECT {
+        left: l + slide,
+        top: t + header - top_gap,
+        right: r + slide,
+        bottom: b + header - top_gap,
+    })
 }
 
 /// 把界面画到任意 DC（窗口的 WM_PAINT、WM_PRINTCLIENT、离屏预览共用）
@@ -1120,6 +1133,49 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
         scale: state.scale,
         aa: crate::aa::Canvas::new(dc),
     };
+
+    // 「用量历史」页的动画帧：页头和卡片都没变，只重画下面那块、只贴那一块。
+    // 整窗重画 + 两次整窗贴图是之前 4~5ms 的主要开销。
+    if state.tab == 2 && !state.hist_full {
+        let needs_full = state
+            .history
+            .as_ref()
+            .map(|embed| embed.needs_full())
+            .unwrap_or(true);
+        if !needs_full {
+            let header = (64.0 * state.scale).round() as i32;
+            let dirty = draw_history_panel(dc, state, client);
+            let area = dirty.unwrap_or(RECT {
+                left: 0,
+                top: header,
+                right: client.right,
+                bottom: client.bottom,
+            });
+            let (left, top) = (area.left.max(0), area.top.max(header));
+            let (right, bottom) = (area.right.min(client.right), area.bottom.min(client.bottom));
+            if right > left && bottom > top {
+                BitBlt(
+                    hdc,
+                    left,
+                    top,
+                    right - left,
+                    bottom - top,
+                    dc,
+                    left,
+                    top,
+                    SRCCOPY,
+                );
+            }
+            if let Some(start) = frame_start {
+                crate::debug_log(&format!(
+                    "tab2 partial {}us",
+                    start.elapsed().as_micros()
+                ));
+            }
+            return;
+        }
+    }
+
     let l = layout(state, client);
 
     // 底色 + 卡片（卡片铺满客户区，圆角靠 DWM）
@@ -1200,7 +1256,8 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
 
     // 用量历史标签页：整块交给历史面板画
     if state.tab == 2 {
-        draw_history_panel(dc, state, client);
+        let _ = draw_history_panel(dc, state, client);
+        state.hist_full = false;
         BitBlt(hdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
         if let Some(start) = frame_start {
             crate::debug_log(&format!("settings tab2 frame {}us", start.elapsed().as_micros()));
@@ -2977,6 +3034,8 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
             tab,
             stats: None,
             history: None,
+            hist_full: true,
+            timer_ms: 0,
             tab_anim: 1.0,
             tab_dir: 1.0,
             sw: [
@@ -3076,12 +3135,77 @@ pub unsafe fn preview_png(path: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
+    // NST_SETTINGS_CLICKTEST=1：对着第 4 个区间药丸发一次真实点击，看区间有没有变
+    if std::env::var("NST_SETTINGS_CLICKTEST").is_ok() {
+        let state = state_of(hwnd);
+        if !state.is_null() {
+            // 先把数据等齐（文件那批可能要几秒）
+            for _ in 0..300 {
+                let mut waiting = false;
+                if let Some(embed) = (*state).history.as_mut() {
+                    embed.pump();
+                    waiting = embed.is_loading();
+                }
+                if !waiting {
+                    break;
+                }
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // 画一帧，让药丸/滚动条的矩形算出来
+            SendMessageW(hwnd, WM_APP_ANIM, 0, 0);
+            let pill = (*state)
+                .history
+                .as_ref()
+                .and_then(|embed| embed.pills().get(3).copied());
+            let before = (*state).history.as_ref().map(|e| e.range()).unwrap_or(9);
+            crate::debug_log(&format!("clicktest pill={pill:?} before={before}"));
+            if let Some((left, top, right, bottom)) = pill {
+                let x = (left + right) / 2;
+                let y = (top + bottom) / 2;
+                let lp = (((y as isize) << 16) | (x as isize & 0xFFFF)) as isize;
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 0, lp);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, lp);
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_millis(700) {
+                    while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let after = (*state).history.as_ref().map(|e| e.range()).unwrap_or(9);
+            crate::debug_log(&format!("clicktest after={after}"));
+
+            // 明细表滚动条：按下去、往下拖 60px，看滚动行数
+            let bar = (*state).history.as_ref().and_then(|e| e.bar_rect());
+            crate::debug_log(&format!("dragtest bar={bar:?}"));
+            if let Some((left, top, right, bottom)) = bar {
+                let x = (left + right) / 2;
+                let y0 = (top + bottom) / 2;
+                let y1 = (y0 + 80).min(bottom - 2);
+                let lp = |y: i32| (((y as isize) << 16) | (x as isize & 0xFFFF)) as isize;
+                let before = (*state).history.as_ref().map(|e| e.scroll_rows()).unwrap_or(9);
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 0, lp(y0));
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp(y1));
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, lp(y1));
+                let after = (*state).history.as_ref().map(|e| e.scroll_rows()).unwrap_or(9);
+                crate::debug_log(&format!("dragtest before={before} after={after}"));
+            }
+        }
+    }
+
     // NST_SETTINGS_ANIMATE=1：模拟点一次「7 天」，跑 0.5 秒动画，用来量帧开销
     if std::env::var("NST_SETTINGS_ANIMATE").is_ok() {
         let state = state_of(hwnd);
         if !state.is_null() {
             if let Some(embed) = (*state).history.as_mut() {
-                embed.click_range(2);
+                let next = if embed.range() == 2 { 4 } else { 2 };
+                embed.click_range(next);
             }
             SetTimer(hwnd, TIMER_HISTORY, 16, None);
             start_anim(hwnd);
@@ -3733,6 +3857,16 @@ fn advance_anim(state: &mut State) {
         state.ai_open = goal;
     }
 
+    // 「用量历史」的柱形动画：搭 60fps 线程的车（实测 WM_TIMER 只有 ~15Hz，太顿）
+    if state.tab == 2 {
+        if let Some(embed) = state.history.as_mut() {
+            embed.pump();
+            if embed.step() {
+                busy = true;
+            }
+        }
+    }
+
     // 标签切换的滑入
     if state.tab_anim < 1.0 {
         state.tab_anim += (1.0 - state.tab_anim) * (1.0 - (-dt * 20.0).exp());
@@ -3783,6 +3917,7 @@ fn switch_tab(state: &mut State, tab: usize) {
             }
         }
         2 => {
+            state.hist_full = true;
             if state.history.is_none() {
                 state.history = Some(Box::new(crate::history_ui::Embed::new()));
             }
@@ -3794,8 +3929,10 @@ fn switch_tab(state: &mut State, tab: usize) {
         if tab == 2 {
             // 数据是后台线程分批送来的，200ms 看一次就够，别拿 60fps 动画线程去转
             SetTimer(state.hwnd, TIMER_HISTORY, 200, None);
+            state.timer_ms = 200;
         } else {
             KillTimer(state.hwnd, TIMER_HISTORY);
+            state.timer_ms = 0;
         }
     }
     start_anim(state.hwnd);
@@ -4310,7 +4447,9 @@ unsafe extern "system" fn dialog_proc(
                     }
                     if embed.click(ex, ey) {
                         // 换区间/来源有柱形动画：交给定时器按墙钟推进
+                        state.hist_full = true;
                         SetTimer(hwnd, TIMER_HISTORY, 16, None);
+                        state.timer_ms = 16;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
@@ -4529,22 +4668,40 @@ unsafe extern "system" fn dialog_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_HISTORY {
+
                 let state = state_of(hwnd);
                 if !state.is_null() && (*state).tab == 2 {
                     let mut keep = false;
-                    let mut fast = false;
+                    let fast = false;
                     if let Some(embed) = (*state).history.as_mut() {
                         embed.pump();
-                        // 柱子动画按墙钟推进；数据还在加载就继续慢速轮询
-                        fast = embed.step();
-                        keep = embed.needs_timer();
+                        // 动画由 60fps 那条线程推进，这里只管数据加载的慢速轮询
+                        keep = embed.is_loading();
                     }
-                    if keep {
-                        SetTimer(hwnd, TIMER_HISTORY, if fast { 16 } else { 200 }, None);
+                    let _ = fast;
+                    let want = if !keep {
+                        0
+                    } else if fast {
+                        16
                     } else {
-                        KillTimer(hwnd, TIMER_HISTORY);
+                        200
+                    };
+                    // 只在间隔变化时重设：每帧 SetTimer 会把计时重置，反而变慢
+                    if want != (*state).timer_ms {
+                        if want == 0 {
+                            KillTimer(hwnd, TIMER_HISTORY);
+                        } else {
+                            SetTimer(hwnd, TIMER_HISTORY, want as u32, None);
+                        }
+                        (*state).timer_ms = want;
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if fast {
+                        // 动画帧立刻画：等消息队列自然合成会掉帧（和独立窗口一个做法）
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        UpdateWindow(hwnd);
+                    } else {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 } else {
                     KillTimer(hwnd, TIMER_HISTORY);
                 }
@@ -4556,6 +4713,10 @@ unsafe extern "system" fn dialog_proc(
             let state = state_of(hwnd);
             if !state.is_null() {
                 advance_anim(&mut *state);
+                if (*state).tab == 2 {
+                    // 历史页的柱形动画：立刻画，节奏才跟得上 16ms
+                    UpdateWindow(hwnd);
+                }
             }
             0
         }
