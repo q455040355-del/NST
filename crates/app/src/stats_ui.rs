@@ -1985,6 +1985,17 @@ enum Action {
     ClearExclusions,
 }
 
+/// 面板处理完一次点击后告诉宿主的事
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// 什么也没发生
+    Idle,
+    /// 需要重画
+    Repaint,
+    /// 点了「统计设置」：宿主应该切回设置页
+    ShowSettings,
+}
+
 /// 活动统计面板。
 ///
 /// 它不建窗口——设置窗把它当作第二个标签页，负责给它一块区域和坐标变换。
@@ -2032,13 +2043,13 @@ impl Panel {
         );
     }
 
-    /// 左键。坐标是面板自己的逻辑坐标（0..W, 0..H）；返回是否需要重画。
-    pub fn click(&mut self, x: f32, y: f32) -> bool {
+    /// 左键。坐标是面板自己的逻辑坐标（0..W, 0..H）。
+    pub fn click(&mut self, x: f32, y: f32) -> Outcome {
         match hit(self, x, y) {
             Some(Action::Tab(page)) => {
                 self.page = page;
                 self.toast = None;
-                true
+                Outcome::Repaint
             }
             Some(Action::ToggleRecording) => {
                 let next = !self.recording;
@@ -2050,24 +2061,24 @@ impl Panel {
                 } else {
                     "已暂停 · 暂停期间不累计".to_string()
                 });
-                true
+                Outcome::Repaint
             }
             Some(Action::ExportCsv) => {
                 self.toast = Some(crate::export_stats_csv(self.snap.window.range));
-                true
+                Outcome::Repaint
             }
             Some(Action::Range(range)) => {
                 self.snap.window = crate::stats_window(range);
-                true
+                Outcome::Repaint
             }
             Some(Action::ClearExclusions) => {
                 crate::clear_stats_exclusion();
                 self.snap.excluded.clear();
-                true
+                Outcome::Repaint
             }
-            // 这个面板里没有「设置」和「关闭」——窗口归设置窗管
-            Some(Action::OpenSettings) | Some(Action::ExcludeApp(_)) => false,
-            None => false,
+            // 「统计设置」：面板内的按钮，但切页归宿主管
+            Some(Action::OpenSettings) => Outcome::ShowSettings,
+            Some(Action::ExcludeApp(_)) | None => Outcome::Idle,
         }
     }
 

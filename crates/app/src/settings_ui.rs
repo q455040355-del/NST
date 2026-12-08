@@ -134,9 +134,9 @@ const TR_BOX_H: f32 = 30.0;
 const CONTENT_TOP: f32 = 65.0;
 /// 内容总高度（最后一行 + 一点留白）；窗口比这个矮就出现滚动
 const CONTENT_BOTTOM: f32 = 600.0;
-/// 窗口尺寸（逻辑像素）：两列铺开，1080p 上不用滚动就能看全
-const WINDOW_W: f32 = 760.0;
-const WINDOW_H: f32 = 676.0;
+/// 窗口尺寸（逻辑像素）：和「Token 用量历史」窗一样大，两列铺开，1080p 上不用滚动就能看全
+const WINDOW_W: f32 = 900.0;
+const WINDOW_H: f32 = 760.0;
 /// 页脚（分割线 + 完成按钮）高度
 const FOOTER_H: f32 = 64.0;
 
@@ -4083,13 +4083,21 @@ unsafe extern "system" fn dialog_proc(
                     }
                     return 0;
                 }
-                let needs = state
+                let outcome = state
                     .stats
                     .as_mut()
                     .map(|panel| panel.click(lx, ly))
-                    .unwrap_or(false);
-                if needs {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    .unwrap_or(crate::stats_ui::Outcome::Idle);
+                match outcome {
+                    crate::stats_ui::Outcome::Idle => {}
+                    crate::stats_ui::Outcome::Repaint => {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    crate::stats_ui::Outcome::ShowSettings => {
+                        // 统计页右上角那个「统计设置」就是切回第一个标签
+                        switch_tab(state, 0);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }
