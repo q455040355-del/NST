@@ -5,3 +5,11 @@ icons-export/
 
 # 本地草稿：设计稿、构建日志、临时截图，不进仓库
 .scratch/
+
+# 离线构建缓存与设计预览（可删，删了照常联网构建）
+.cargohome/
+.cargo/
+.tmp/
+probe/target/
+probe/vendor/
+design/target/

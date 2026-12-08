@@ -20,6 +20,7 @@ mod panel;
 mod settings_ui;
 mod scroll;
 mod shot;
+mod stats_ui;
 mod theme;
 mod tray;
 mod ui;
@@ -155,6 +156,8 @@ const ID_OCR: usize = 1303;
 const ID_GIF: usize = 1304;
 const ID_NETPROC: usize = 1305;
 const ID_NETPROC_RETRY: usize = 1307;
+const ID_STATS: usize = 1308;
+const ID_STATS_TOGGLE: usize = 1309;
 const ID_QUIT: usize = 1099;
 
 fn main() {
@@ -264,6 +267,28 @@ fn main() {
                 path.to_string_lossy(),
                 if ok { "ok" } else { "failed" }
             ));
+            return;
+        }
+
+        // 调试用：活动统计三页 × 明暗，离屏渲染成 PNG（NST_STATS_PREVIEW=D:\tmp\stats.png）
+        if let Some(path) = std::env::var_os("NST_STATS_PREVIEW") {
+            let base = path
+                .to_string_lossy()
+                .trim_end_matches(".png")
+                .to_string();
+            let snapshot = stats_ui::Snapshot::demo();
+            let mut ok = true;
+            for (page, name) in ["keyboard", "history", "apps"].iter().enumerate() {
+                for (dark, theme_name) in [(false, "light"), (true, "dark")] {
+                    ok &= save_stats_png(
+                        &format!("{base}-{name}-{theme_name}.png"),
+                        page,
+                        dark,
+                        &snapshot,
+                    );
+                }
+            }
+            crate::debug_log(&format!("stats preview -> {ok}"));
             return;
         }
 
@@ -1200,11 +1225,14 @@ unsafe extern "system" fn wnd_proc(
         WM_CREATE => {
             let settings = Settings::load();
             let netproc_enabled = settings.netproc_enabled;
+            let stats_enabled = settings.stats_enabled;
             let panel = Box::new(Panel::new(hwnd, settings));
             let ptr = Box::into_raw(panel);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             // 设置里开着「进程明细」才去提权拉助手（关着完全不碰 ETW / 不弹 UAC）
             netproc::init(netproc_enabled);
+            // 设置里开着「活动统计」才起采集线程（关着不建库、不碰 Raw Input）
+            stats_sync(stats_enabled);
             PostMessageW(hwnd, WM_APP_TICK, 0, 0);
             diag_state("created", hwnd);
             0
@@ -1765,6 +1793,12 @@ fn show_menu(hwnd: HWND) {
     if ai {
         rows.push(menu::Entry::item(ID_HISTORY, "Token 用量历史…"));
     }
+    rows.push(menu::Entry::checked(
+        ID_STATS_TOGGLE,
+        "记录活动统计",
+        panel.settings.stats_enabled,
+    ));
+    rows.push(menu::Entry::item(ID_STATS, "活动统计…"));
     rows.push(menu::Entry::item(ID_SETTINGS, "设置…"));
     rows.push(menu::Entry::separator());
     if panel.settings.shot_enabled {
@@ -1812,6 +1846,15 @@ fn handle_command(hwnd: HWND, command: usize) {
             ID_GAUGE_NONE => panel.set_gauge("none"),
             ID_HISTORY => {
                 history_ui::open(hwnd);
+            }
+            ID_STATS => {
+                stats_ui::open(!theme::taskbar_is_light(), stats_snapshot());
+            }
+            ID_STATS_TOGGLE => {
+                panel.settings.stats_enabled = !panel.settings.stats_enabled;
+                let enabled = panel.settings.stats_enabled;
+                panel.settings.save();
+                stats_sync(enabled);
             }
             ID_NETPROC => {
                 let enabled = !panel.settings.netproc_enabled;
@@ -2179,9 +2222,542 @@ pub(crate) fn dpi_for_window(hwnd: HWND) -> u32 {
     }
 }
 
+/// 采集线程句柄（关着就是 None）
+static STATS_CAPTURE: std::sync::Mutex<Option<netspeed_core::stats_capture::Handle>> =
+    std::sync::Mutex::new(None);
+
+/// 按设置开关采集线程：开着且没起就起，关着且起着就停
+fn stats_sync(enabled: bool) {
+    let Ok(mut slot) = STATS_CAPTURE.lock() else {
+        return;
+    };
+    if enabled {
+        if slot.is_none() {
+            let db = netspeed_core::stats::default_path();
+            let offset = netspeed_core::stats_capture::local_offset_now();
+            if let Some(handle) = netspeed_core::stats_capture::start(db, offset) {
+                *slot = Some(handle);
+            }
+        }
+    } else if let Some(handle) = slot.take() {
+        handle.stop();
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 时间范围 → (起, 止) 的半开区间。抽出来是为了能单测。
+fn range_bounds(range: stats_ui::Range, today: i64, earliest: Option<i64>) -> (i64, i64) {
+    let day = 86_400i64;
+    let from = match range {
+        stats_ui::Range::Today => today,
+        stats_ui::Range::Yesterday => today - day,
+        stats_ui::Range::Week => today - 6 * day,
+        stats_ui::Range::Month => today - 29 * day,
+        stats_ui::Range::Year => today - 364 * day,
+        stats_ui::Range::All => earliest.unwrap_or(today - 29 * day),
+    };
+    let to = match range {
+        stats_ui::Range::Yesterday => today,
+        _ => today + day,
+    };
+    (from, to)
+}
+
+/// 历史页切换时间范围时重新查一次
+pub(crate) fn stats_window(range: stats_ui::Range) -> stats_ui::Window {
+    let now = unix_now();
+    match netspeed_core::stats::Store::open(netspeed_core::stats::default_path()) {
+        Ok(store) => window_from(&store, range, now),
+        Err(_) => stats_ui::Window::demo(range),
+    }
+}
+
+/// 真的查询逻辑（从 `stats_window` 里拆出来，方便用临时库单测）
+fn window_from(
+    store: &netspeed_core::stats::Store,
+    range: stats_ui::Range,
+    now: i64,
+) -> stats_ui::Window {
+    let today = netspeed_core::stats::day_start(now);
+    let day = 86_400i64;
+    let earliest = store.earliest_day().ok().flatten();
+    let (from, to) = range_bounds(range, today, earliest);
+    let len = (to - from).max(day);
+    let cur = store.window_stat(from, to).unwrap_or_default();
+    let prev = store.window_stat(from - len, from).unwrap_or_default();
+    let pct = |now: u64, before: u64| -> f32 {
+        if before == 0 {
+            0.0
+        } else {
+            ((now as f64 - before as f64) / before as f64 * 100.0) as f32
+        }
+    };
+
+    // 分钟级只保留 7 天：再往前就只剩日汇总
+    let hours_available = from >= today - 6 * day;
+    let rhythm = if hours_available {
+        store.window_rhythm(from, to).unwrap_or([[0; 24]; 7])
+    } else {
+        [[0; 24]; 7]
+    };
+
+    let raw = store.window_series(from, to).unwrap_or_default();
+    let offset = netspeed_core::stats_capture::local_offset_now();
+    let label = |ts: i64| {
+        let days = (ts + offset).div_euclid(86_400);
+        let (_, m, d) = netspeed_core::stats::civil_from_days(days);
+        format!("{m:02}/{d:02}")
+    };
+    let series: Vec<(String, u32)> = raw.iter().map(|(ts, v)| (label(*ts), *v)).collect();
+
+    // 排除名单在查询层就生效：排行、总量、小时分布、占比必须口径一致
+    let excluded = netspeed_core::settings::Settings::load().stats_exclude;
+    let all_apps = store.apps_range(from, to).unwrap_or_default();
+    let apps: Vec<_> = all_apps
+        .into_iter()
+        .filter(|a| {
+            !excluded
+                .iter()
+                .any(|x| *x == a.exe.to_lowercase())
+        })
+        .collect();
+    let app_secs: u64 = apps.iter().map(|a| a.secs).sum();
+    let active_secs: u64 = apps.iter().map(|a| a.active_secs).sum();
+    let active_ratio = if app_secs > 0 {
+        active_secs as f32 / app_secs as f32
+    } else {
+        0.0
+    };
+
+    let span = match (raw.first(), raw.last()) {
+        (Some((a, _)), Some((b, _))) => format!("{}—{}", label(*a), label(*b)),
+        _ => "还没有数据".to_string(),
+    };
+
+    // 三页共用的细粒度数据
+    let keys_by_vk = store.window_keys(from, to).unwrap_or([0u32; 256]);
+    let total_keys: u32 = keys_by_vk.iter().sum();
+    let fingers = netspeed_core::stats::finger_load(&keys_by_vk);
+    let correction = if total_keys > 0 {
+        keys_by_vk[0x08] as f32 / total_keys as f32 * 100.0
+    } else {
+        0.0
+    };
+    let hour_profile = if hours_available {
+        store.window_hours(from, to).unwrap_or([0u32; 24])
+    } else {
+        [0u32; 24]
+    };
+    let app_hour_profile = store
+        .app_hours_excluding(from, to, &excluded)
+        .unwrap_or([0u32; 24]);
+    let app_list: Vec<(String, u32, u32)> = apps
+        .iter()
+        .map(|a| {
+            let active = if a.secs > 0 {
+                (a.active_secs * 100 / a.secs) as u32
+            } else {
+                0
+            };
+            (a.exe.clone(), a.secs as u32, active)
+        })
+        .collect();
+
+    stats_ui::Window {
+        range,
+        keys: cur.keys,
+        wheel: cur.wheel,
+        app_secs,
+        active_ratio,
+        delta_keys: pct(cur.keys, prev.keys),
+        delta_wheel: pct(cur.wheel, prev.wheel),
+        delta_app: pct(app_secs, apps_before(store, from - len, from)),
+        delta_active: 0.0,
+        rhythm,
+        series,
+        span,
+        hours_available,
+        days_recorded: cur.active_days,
+        keys_by_vk,
+        hours: hour_profile,
+        app_hours: app_hour_profile,
+        clicks: cur.clicks,
+        peak_kpm: store.window_peak_kpm(from, to).unwrap_or(0),
+        fingers,
+        correction,
+        source_share: source_share(&app_list),
+        apps: app_list,
+    }
+}
+
+fn apps_before(
+    store: &netspeed_core::stats::Store,
+    from: i64,
+    to: i64,
+) -> u64 {
+    store
+        .apps_range(from, to)
+        .map(|list| list.iter().map(|a| a.secs).sum())
+        .unwrap_or(0)
+}
+
+/// 把 core 的查询结果翻成界面要的形状。库不在 / 读失败就退回示例数据。
+pub(crate) fn stats_snapshot() -> stats_ui::Snapshot {
+    let now = unix_now();
+    let path = netspeed_core::stats::default_path();
+    let Ok(store) = netspeed_core::stats::Store::open(&path) else {
+        return stats_ui::Snapshot::demo();
+    };
+    let Ok(s) = store.snapshot(now) else {
+        return stats_ui::Snapshot::demo();
+    };
+    let (life_keys, life_clicks, life_wheel) = store.lifetime_totals();
+    let wear = |used: u64, rating: u64| (used as f32 / rating as f32).clamp(0.0, 1.0);
+    let k = wear(life_keys, 50_000_000);
+    let c = wear(life_clicks, 20_000_000);
+    let w = wear(life_wheel, 5_000_000);
+    let mut apps = Vec::with_capacity(s.apps.len());
+    let excluded_now = netspeed_core::settings::Settings::load().stats_exclude;
+    for app in &s.apps {
+        if excluded_now.iter().any(|x| *x == app.exe.to_lowercase()) {
+            continue;
+        }
+        let active = if app.secs > 0 {
+            (app.active_secs * 100 / app.secs) as u32
+        } else {
+            0
+        };
+        apps.push((app.exe.clone(), app.secs as u32, active));
+    }
+    let active_secs: u64 = s
+        .apps
+        .iter()
+        .filter(|a| !excluded_now.iter().any(|x| *x == a.exe.to_lowercase()))
+        .map(|a| a.active_secs)
+        .sum();
+    let total_secs: u64 = s
+        .apps
+        .iter()
+        .filter(|a| !excluded_now.iter().any(|x| *x == a.exe.to_lowercase()))
+        .map(|a| a.secs)
+        .sum();
+    let streak = s.week.iter().rev().take_while(|v| **v > 0).count() as u32;
+    let (switches, longest_focus) = store.app_focus(now).unwrap_or((0, 0));
+    let excluded = netspeed_core::settings::Settings::load().stats_exclude;
+    let achievements_now = achievement_views(&store, now);
+    stats_ui::Snapshot {
+        today_keys: s.day.keys,
+        keys: s.keys,
+        app_hours: store
+            .app_hours_excluding(
+                netspeed_core::stats::day_start(now),
+                netspeed_core::stats::day_start(now) + 86_400,
+                &excluded_now,
+            )
+            .unwrap_or([0; 24]),
+        source_share: source_share(&apps),
+        peak_kpm: s.day.peak_kpm,
+        peak_apm: s.day.peak_apm,
+        clicks: s.day.clicks as u32,
+        scroll: s.day.wheel as u32,
+        week: s.week,
+        fingers: s.fingers,
+        correction: s.correction,
+        life: [
+            (k, (1.0 - k) * 4.0),
+            (c, (1.0 - c) * 4.0),
+            (w, (1.0 - w) * 4.0),
+        ],
+        hours: s.hours,
+        month: s.month,
+        wall: s.wall,
+        apps,
+        app_secs: total_secs,
+        active_ratio: if total_secs > 0 {
+            active_secs as f32 / total_secs as f32
+        } else {
+            0.0
+        },
+        switches,
+        longest_focus,
+        streak_days: streak,
+        recording: netspeed_core::stats_capture::is_running(),
+        db_bytes: store.size_bytes(),
+        date_label: date_label(now),
+        window: stats_window(stats_ui::Range::Week),
+        excluded,
+        achievements: achievements_now.clone(),
+        achieved_total: achievements_now.iter().filter(|a| a.achieved).count() as u32,
+        achievement_total: netspeed_core::stats::ACHIEVEMENTS.len() as u32,
+        last_beat: store.heartbeat(),
+    }
+}
+
+/// 成就：按进度从高到低排，界面取前三条
+fn achievement_views(
+    store: &netspeed_core::stats::Store,
+    now: i64,
+) -> Vec<stats_ui::AchievementView> {
+    let mut list = store.achievements(now).unwrap_or_default();
+    list.sort_by(|a, b| {
+        b.ratio()
+            .partial_cmp(&a.ratio())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    list.into_iter()
+        .map(|a| stats_ui::AchievementView {
+            title: a.title.to_string(),
+            progress: a.progress,
+            target: a.target,
+            unit: a.unit.to_string(),
+            achieved: a.achieved(),
+        })
+        .collect()
+}
+
+/// 把应用按「代码 / 通讯 / 浏览 / 其他」分类，算各占多少前台时间
+fn source_share(apps: &[(String, u32, u32)]) -> [f32; 4] {
+    const CODE: &[&str] = &[
+        "code.exe", "code - insiders.exe", "cursor.exe", "devenv.exe", "idea64.exe",
+        "webstorm64.exe", "goland64.exe", "pycharm64.exe", "clion64.exe", "rider64.exe",
+        "zed.exe", "sublime_text.exe", "notepad++.exe", "windowsterminal.exe", "wt.exe",
+        "powershell.exe", "cmd.exe", "windows terminal.exe", "rustrover64.exe",
+    ];
+    const CHAT: &[&str] = &[
+        "wechat.exe", "weixin.exe", "qq.exe", "tim.exe", "dingtalk.exe", "feishu.exe",
+        "lark.exe", "telegram.exe", "discord.exe", "slack.exe", "teams.exe", "ms-teams.exe",
+        "wxwork.exe",
+    ];
+    const BROWSE: &[&str] = &[
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
+        "360se.exe", "360chrome.exe", "safari.exe", "arc.exe",
+    ];
+    let mut buckets = [0f64; 4];
+    for (name, secs, _) in apps {
+        let lower = name.to_lowercase();
+        let idx = if CODE.contains(&lower.as_str()) {
+            0
+        } else if CHAT.contains(&lower.as_str()) {
+            1
+        } else if BROWSE.contains(&lower.as_str()) {
+            2
+        } else {
+            3
+        };
+        buckets[idx] += *secs as f64;
+    }
+    let total: f64 = buckets.iter().sum();
+    let mut out = [0f32; 4];
+    if total > 0.0 {
+        for i in 0..4 {
+            out[i] = (buckets[i] / total) as f32;
+        }
+    }
+    out
+}
+
+/// 「2026 年 12 月 8 日 · 周一」
+fn date_label(now: i64) -> String {
+    let local = now + netspeed_core::stats_capture::local_offset_now();
+    let days = local.div_euclid(86_400);
+    let (y, m, d) = netspeed_core::stats::civil_from_days(days);
+    // 1970-01-01 是周四
+    let weekday = ["周四", "周五", "周六", "周日", "周一", "周二", "周三"]
+        [(days.rem_euclid(7)) as usize];
+    format!("{y} 年 {m} 月 {d} 日 · {weekday}")
+}
+
+/// 打开设置窗（统计窗口的「统计设置」按钮也走这里）
+pub(crate) fn open_settings_window() {
+    unsafe {
+        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), std::ptr::null());
+        if hwnd.is_null() {
+            return;
+        }
+        if let Some(panel) = panel_mut(hwnd) {
+            let settings = panel.settings.clone();
+            settings_ui::open(hwnd, &settings);
+        }
+    }
+}
+
+/// 统计窗口的「暂停 / 开始记录」：改设置、落盘、起停采集线程
+pub(crate) fn apply_stats_enabled(enabled: bool) {
+    unsafe {
+        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), std::ptr::null());
+        if let Some(panel) = panel_mut(hwnd) {
+            panel.settings.stats_enabled = enabled;
+            panel.settings.save();
+        }
+    }
+    stats_sync(enabled);
+}
+
+/// 真正写文件的那一段（拆出来是为了能用临时库单测）
+fn export_csv_files(
+    store: &netspeed_core::stats::Store,
+    from: i64,
+    to: i64,
+    dir: &std::path::Path,
+    tag: &str,
+    stamp: &str,
+    range_label: &str,
+) -> Result<(usize, usize), String> {
+    let apps = store.apps_range(from, to).unwrap_or_default();
+    let keys = store.window_keys(from, to).unwrap_or([0u32; 256]);
+    std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录：{e}"))?;
+
+    let mut app_csv = format!("# 范围：{range_label}（{stamp}）\n应用,前台秒数,有效秒数,占比\n");
+    let total: u64 = apps.iter().map(|a| a.secs).sum();
+    for app in &apps {
+        let share = if total > 0 {
+            app.secs as f64 / total as f64 * 100.0
+        } else {
+            0.0
+        };
+        app_csv.push_str(&format!(
+            "{},{},{},{:.1}%\n",
+            app.exe.replace(',', " "),
+            app.secs,
+            app.active_secs,
+            share
+        ));
+    }
+    std::fs::write(dir.join(format!("app-usage-{tag}-{stamp}.csv")), app_csv)
+        .map_err(|e| format!("写应用 CSV 失败：{e}"))?;
+
+    let mut key_csv = format!("# 范围：{range_label}（{stamp}）\n虚拟键码,按键次数,占比\n");
+    let key_total: u32 = keys.iter().sum();
+    for (vk, count) in keys.iter().enumerate() {
+        if *count == 0 {
+            continue;
+        }
+        let share = if key_total > 0 {
+            *count as f64 / key_total as f64 * 100.0
+        } else {
+            0.0
+        };
+        key_csv.push_str(&format!("{vk:#04X},{count},{share:.2}%\n"));
+    }
+    std::fs::write(dir.join(format!("key-usage-{tag}-{stamp}.csv")), key_csv)
+        .map_err(|e| format!("写按键 CSV 失败：{e}"))?;
+
+    Ok((apps.len(), keys.iter().filter(|c| **c > 0).count()))
+}
+
+/// 应用排行的排除名单：加/减一个 exe，写回设置
+pub(crate) fn toggle_stats_exclusion(exe: &str) {
+    let name = exe.trim().to_lowercase();
+    if name.is_empty() {
+        return;
+    }
+    unsafe {
+        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), std::ptr::null());
+        if let Some(panel) = panel_mut(hwnd) {
+            let list = &mut panel.settings.stats_exclude;
+            if let Some(pos) = list.iter().position(|x| *x == name) {
+                list.remove(pos);
+            } else {
+                list.push(name);
+            }
+            panel.settings.save();
+        }
+    }
+}
+
+/// 当前排除名单（界面右键改完要重新读）
+pub(crate) fn stats_excluded_list() -> Vec<String> {
+    netspeed_core::settings::Settings::load().stats_exclude
+}
+
+/// 清空排除名单
+pub(crate) fn clear_stats_exclusion() {
+    unsafe {
+        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), std::ptr::null());
+        if let Some(panel) = panel_mut(hwnd) {
+            panel.settings.stats_exclude.clear();
+            panel.settings.save();
+        }
+    }
+}
+
+/// 导出今天的应用使用 CSV，返回给界面显示的一句话
+pub(crate) fn export_stats_csv(range: stats_ui::Range) -> String {
+    let now = unix_now();
+    let Ok(store) = netspeed_core::stats::Store::open(netspeed_core::stats::default_path()) else {
+        return "导出失败：打不开统计库".to_string();
+    };
+    let today = netspeed_core::stats::day_start(now);
+    let earliest = store.earliest_day().ok().flatten();
+    let (from, to) = range_bounds(range, today, earliest);
+    let dir = netspeed_core::stats::default_path()
+        .parent()
+        .map(|p| p.join("exports"))
+        .unwrap_or_else(std::env::temp_dir);
+    let stamp = {
+        let local = now + netspeed_core::stats_capture::local_offset_now();
+        let days = local.div_euclid(86_400);
+        let (y, m, d) = netspeed_core::stats::civil_from_days(days);
+        format!("{y:04}{m:02}{d:02}")
+    };
+    let tag = match range {
+        stats_ui::Range::Today => "today",
+        stats_ui::Range::Yesterday => "yesterday",
+        stats_ui::Range::Week => "week",
+        stats_ui::Range::Month => "month",
+        stats_ui::Range::Year => "year",
+        stats_ui::Range::All => "all",
+    };
+    match export_csv_files(&store, from, to, &dir, tag, &stamp, range.label()) {
+        Ok((apps, keys)) => format!(
+            "已导出 {} 天 · 应用 {} 行 / 按键 {} 键 → {}",
+            (to - from) / 86_400,
+            apps,
+            keys,
+            dir.display()
+        ),
+        Err(err) => format!("导出失败：{err}"),
+    }
+}
+
+/// 1970-01-01 起的天数 → (年, 月, 日)
+/// 把活动统计的一页离屏渲染成 PNG（预览用，不进正常运行路径）
+unsafe fn save_stats_png(path: &str, page: usize, dark: bool, snapshot: &stats_ui::Snapshot) -> bool {
+    let Some(view) = stats_ui::Offscreen::render(page, 1.0, dark, snapshot) else {
+        return false;
+    };
+    let (width, height) = (view.width, view.height);
+    let bits = view.bits();
+    if bits.is_null() {
+        return false;
+    }
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for index in 0..(width * height) as usize {
+        let offset = index * 4;
+        rgba.push(*bits.add(offset + 2));
+        rgba.push(*bits.add(offset + 1));
+        rgba.push(*bits.add(offset));
+        rgba.push(255);
+    }
+    image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .map(|buffer| buffer.save(path).is_ok())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::export_csv_files;
     use super::is_remote_client_exe;
+    use super::range_bounds;
+    use super::source_share;
+    use super::stats_ui;
+    use super::window_from;
 
     #[test]
     fn remote_client_exe_names() {
@@ -2196,5 +2772,168 @@ mod tests {
         assert!(!is_remote_client_exe(r"C:\Windows\explorer.exe"));
         assert!(!is_remote_client_exe(r"C:\Tools\GameViewerHelper\foo.exe"));
         assert!(!is_remote_client_exe(""));
+    }
+
+    #[test]
+    fn window_from_queries_real_ranges() {
+        use netspeed_core::stats::{Minute, Store};
+        let dir = std::env::temp_dir().join("nst-window-tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("win.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+        netspeed_core::stats::set_local_offset(0);
+        let mut store = Store::open(&path).expect("open");
+        let base = netspeed_core::stats::day_start(1_797_139_200);
+        let day = 86_400i64;
+        // 10 天，每天 9:00 记 100 键
+        let mut rows = Vec::new();
+        for d in 0..10i64 {
+            let mut counts = [0u32; 256];
+            counts[0x41] = 100;
+            rows.push(Minute {
+                ts: base + d * day + 9 * 3_600,
+                counts,
+                clicks: 2,
+                wheel: 1,
+                move_px: 0,
+            });
+        }
+        store.flush(&rows).expect("flush");
+        let now = base + 9 * day + 12 * 3_600; // 第 10 天的中午
+
+        let week = window_from(&store, stats_ui::Range::Week, now);
+        assert_eq!(week.series.len(), 7, "近七天七个点");
+        assert_eq!(week.keys, 700);
+        assert!(week.hours_available, "7 天内还有分钟级数据");
+
+        let month = window_from(&store, stats_ui::Range::Month, now);
+        assert_eq!(month.keys, 1_000, "30 天窗口把 10 天都包住");
+        assert!(!month.hours_available, "超过 7 天就没有小时粒度");
+        assert_eq!(month.rhythm.iter().flatten().sum::<u32>(), 0);
+
+        let all = window_from(&store, stats_ui::Range::All, now);
+        assert_eq!(all.series.len(), 10, "全部 = 库里有记录的 10 天");
+        assert_eq!(all.keys, 1_000);
+        assert_eq!(all.days_recorded, 10);
+
+        let today = window_from(&store, stats_ui::Range::Today, now);
+        assert_eq!(today.series.len(), 1);
+        assert_eq!(today.keys, 100);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn source_share_classifies_apps() {
+        let apps = vec![
+            ("Code.exe".to_string(), 600u32, 600u32),
+            ("WeChat.exe".to_string(), 200, 200),
+            ("chrome.exe".to_string(), 100, 100),
+            ("explorer.exe".to_string(), 100, 100),
+        ];
+        let share = source_share(&apps);
+        assert!((share[0] - 0.6).abs() < 1e-4, "代码 {}", share[0]);
+        assert!((share[1] - 0.2).abs() < 1e-4);
+        assert!((share[2] - 0.1).abs() < 1e-4);
+        assert!((share[3] - 0.1).abs() < 1e-4);
+        assert!((share.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        // 全都不认识就全算「其他」
+        let odd = vec![("whatever.exe".to_string(), 10u32, 10u32)];
+        assert!((source_share(&odd)[3] - 1.0).abs() < 1e-4);
+        // 空列表不能出 NaN
+        assert_eq!(source_share(&[]), [0.0; 4]);
+    }
+
+    #[test]
+    fn csv_export_writes_both_files() {
+        use netspeed_core::stats::{Minute, Store};
+        let dir = std::env::temp_dir().join(format!("nst-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("stats.db");
+        let mut store = Store::open(&db).expect("open");
+        netspeed_core::stats::set_local_offset(0);
+        let base = netspeed_core::stats::day_start(1_797_139_200);
+
+        // 两分钟按键 + 两条应用记录
+        let mut counts = [0u32; 256];
+        counts[0x41] = 3;
+        counts[0x08] = 1;
+        store
+            .flush(&[Minute {
+                ts: base + 10 * 3_600,
+                counts,
+                clicks: 1,
+                wheel: 0,
+                move_px: 0,
+            }])
+            .expect("flush");
+        store
+            .add_app_usage(&[
+                (base + 10 * 3_600, "Code.exe".to_string(), 60, 60),
+                (base + 11 * 3_600, "WeChat.exe".to_string(), 40, 20),
+            ])
+            .expect("apps");
+
+        let out = dir.join("exports");
+        let (apps, keys) =
+            export_csv_files(&store, base, base + 86_400, &out, "week", "20261208", "近七天")
+                .expect("export");
+        assert_eq!(apps, 2);
+        assert_eq!(keys, 2, "A 和退格两个键");
+
+        let app_csv = std::fs::read_to_string(out.join("app-usage-week-20261208.csv")).unwrap();
+        assert!(app_csv.starts_with("# 范围：近七天"), "带范围注释头");
+        assert!(app_csv.contains("应用,前台秒数,有效秒数,占比"));
+        assert!(app_csv.contains("Code.exe,60,60,60.0%"));
+        assert!(app_csv.contains("WeChat.exe,40,20,40.0%"));
+
+        let key_csv = std::fs::read_to_string(out.join("key-usage-week-20261208.csv")).unwrap();
+        assert!(key_csv.contains("虚拟键码,按键次数,占比"));
+        assert!(key_csv.contains("0x41,3,75.00%"));
+        assert!(key_csv.contains("0x08,1,25.00%"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_bounds_are_half_open_and_tile() {
+        let today = 20_796 * 86_400i64;
+        let day = 86_400i64;
+        // 今天 / 昨天 首尾相接
+        assert_eq!(
+            range_bounds(stats_ui::Range::Today, today, None),
+            (today, today + day)
+        );
+        assert_eq!(
+            range_bounds(stats_ui::Range::Yesterday, today, None),
+            (today - day, today)
+        );
+        // 近七天含今天，共 7 天
+        let (from, to) = range_bounds(stats_ui::Range::Week, today, None);
+        assert_eq!(to - from, 7 * day);
+        assert_eq!(to, today + day);
+        // 近 30 天 / 今年 的跨度
+        assert_eq!(
+            range_bounds(stats_ui::Range::Month, today, None).1
+                - range_bounds(stats_ui::Range::Month, today, None).0,
+            30 * day
+        );
+        assert_eq!(
+            range_bounds(stats_ui::Range::Year, today, None).1
+                - range_bounds(stats_ui::Range::Year, today, None).0,
+            365 * day
+        );
+        // 全部：从最早那天开始；没有历史就退回 30 天
+        let earliest = today - 100 * day;
+        assert_eq!(
+            range_bounds(stats_ui::Range::All, today, Some(earliest)),
+            (earliest, today + day)
+        );
+        assert_eq!(
+            range_bounds(stats_ui::Range::All, today, None),
+            (today - 29 * day, today + day)
+        );
     }
 }

@@ -1,4 +1,4 @@
-﻿//! 任务栏网速插件的核心逻辑：设置、网卡统计、内存、格式化。
+//! 任务栏网速插件的核心逻辑：设置、网卡统计、内存、格式化。
 //!
 //! 这一层不依赖任何 UI，便于单独测试与复用（将来 CLI / 其它前端都能用）。
 
@@ -9,6 +9,8 @@ pub mod memory;
 pub mod net;
 pub mod netproc;
 pub mod settings;
+pub mod stats;
+pub mod stats_capture;
 pub mod table;
 pub mod temperature;
 

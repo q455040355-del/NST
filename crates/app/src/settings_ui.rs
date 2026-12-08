@@ -61,6 +61,7 @@ const SW_OCR: usize = 2;
 const SW_GIF: usize = 3;
 const SW_TRANSLATE: usize = 4;
 const SW_AUTOSTART: usize = 5;
+const SW_STATS: usize = 6;
 
 static ANIM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 上一帧还没被画完（消息队列里只允许排一帧，排多了会几帧挤在一起跳）
@@ -158,7 +159,11 @@ enum Hit {
     GifHotkey,
     Scrollbar,
     AutoStart,
+    /// 页脚「活动统计」开关
+    StatsToggle,
     Update,
+    /// 页脚「活动统计…」
+    Stats,
     /// 「翻译」区块右上角的总开关
     TrToggle,
     TrTarget,
@@ -424,6 +429,8 @@ struct State {
     ai_enabled: bool,
     ai_sources: [bool; 6],
     auto_start: bool,
+    /// 活动统计（键鼠 / 历史 / 应用使用）
+    stats_enabled: bool,
     shot_enabled: bool,
     ocr_enabled: bool,
     gif_enabled: bool,
@@ -487,7 +494,7 @@ struct State {
     /// 自己这个窗口（动效线程要往里投消息）
     hwnd: HWND,
     /// 开关滑块位置（0 = 关，1 = 开）；按下标是 SW_* 那一套
-    sw: [f32; 6],
+    sw: [f32; 7],
     /// 翻译区块的「展开度」：0 = 收起，1 = 完全展开
     tr_open: f32,
     /// AI 来源那六格的手风琴展开度
@@ -538,6 +545,10 @@ struct Layout {
     auto_start: RECT,
     /// 页脚「检查更新」按钮
     update: RECT,
+    /// 页脚「活动统计…」按钮
+    stats: RECT,
+    /// 页脚「活动统计」开关（在开机自启右边）
+    stats_toggle: RECT,
     /// 翻译区块：两颗服务商胶囊 + 三个输入框
     tr_chatgpt: RECT,
     tr_deepseek: RECT,
@@ -595,6 +606,8 @@ fn layout(state: &State, client: RECT) -> Layout {
         right,
         bottom: client.bottom - pad,
     };
+    // 页脚左边两个开关：开机自启 + 活动统计
+    let auto_right = (pad + s(4.0, scale) + s(170.0, scale)).min(done.left - s(12.0, scale));
 
     // 两列：左列 pad .. left_right，右列 right_left .. right
     let col_gutter = s(COL_GUTTER, scale);
@@ -714,7 +727,14 @@ fn layout(state: &State, client: RECT) -> Layout {
         auto_start: RECT {
             left: pad + s(4.0, scale),
             top: done.top,
-            right: (pad + s(4.0, scale) + s(170.0, scale)).min(done.left - s(12.0, scale)),
+            right: auto_right,
+            bottom: done.bottom,
+        },
+        // 页脚：开机自启右边的「活动统计」开关
+        stats_toggle: RECT {
+            left: auto_right + s(10.0, scale),
+            top: done.top,
+            right: auto_right + s(10.0, scale) + s(150.0, scale),
             bottom: done.bottom,
         },
         // 翻译是表单：标签在控件上方，控件铺满整列（从列左缘起，不再空出标签列）
@@ -788,6 +808,13 @@ fn layout(state: &State, client: RECT) -> Layout {
             left: done.left - s(12.0, scale) - s(104.0, scale),
             top: done.top,
             right: done.left - s(12.0, scale),
+            bottom: done.bottom,
+        },
+        // 再往左一格：活动统计（口径差、不挡「检查更新」）
+        stats: RECT {
+            left: done.left - s(232.0, scale),
+            top: done.top,
+            right: done.left - s(128.0, scale),
             bottom: done.bottom,
         },
     }
@@ -2113,6 +2140,36 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
 
     // 页脚左边：开机自启（放在这里就不用让内容区再长一行、也不会多出滚动条）
     {
+        // 活动统计（页脚右侧，检查更新左边）
+        {
+            let area = l.stats;
+            let hovered = state.hover == Some(Hit::Stats);
+            let (fill, border) = if hovered {
+                (c.chip_hover, c.chip_hover)
+            } else {
+                (c.chip, mix_white(c.border, 0.05))
+            };
+            p.round(
+                area.left,
+                area.top + p.s(4.0),
+                area.right,
+                area.bottom - p.s(4.0),
+                p.s(8.0),
+                fill,
+                border,
+            );
+            p.text(
+                "活动统计…",
+                state.fonts.value,
+                if hovered { c.text } else { c.text2 },
+                area.left,
+                area.top,
+                area.right,
+                area.bottom,
+                DT_CENTER_ALIGN,
+            );
+        }
+
         // 检查更新（页脚右侧，紧挨「完成」）
         let area = l.update;
         let hovered = state.hover == Some(Hit::Update);
@@ -2175,6 +2232,24 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
 
         switch(sx, sy, sw_w, sw_h, state.sw[SW_AUTOSTART]);
         let _ = mid;
+
+        // 活动统计（页脚第二个开关）
+        let area = l.stats_toggle;
+        let hovered = state.hover == Some(Hit::StatsToggle);
+        let sx = area.right - sw_w;
+        let mid = (area.top + area.bottom) / 2;
+        let sy = mid - sw_h / 2;
+        p.text(
+            "活动统计",
+            state.fonts.value,
+            if hovered { c.text } else { c.text2 },
+            area.left,
+            area.top,
+            sx - p.s(10.0),
+            area.bottom,
+            DT_LEFT,
+        );
+        switch(sx, sy, sw_w, sw_h, state.sw[SW_STATS]);
     }
 
     // 提交（缓冲是常驻的，由 state.back 管，这里不能删）
@@ -2724,6 +2799,7 @@ pub fn open(parent: HWND, settings: &Settings) {
                 settings.ai_codex,
             ],
             auto_start: settings.auto_start,
+            stats_enabled: settings.stats_enabled,
             shot_enabled: settings.shot_enabled,
             ocr_enabled: settings.ocr_enabled,
             gif_enabled: settings.gif_enabled,
@@ -2782,6 +2858,7 @@ pub fn open(parent: HWND, settings: &Settings) {
                 if settings.gif_enabled { 1.0 } else { 0.0 },
                 if settings.translate_enabled { 1.0 } else { 0.0 },
                 if settings.auto_start { 1.0 } else { 0.0 },
+                if settings.stats_enabled { 1.0 } else { 0.0 },
             ],
             tr_open: if settings.translate_enabled { 1.0 } else { 0.0 },
             ai_open: if settings.ai_enabled { 1.0 } else { 0.0 },
@@ -2925,6 +3002,12 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     if contains(&l.update, point) {
         return Some(Hit::Update);
     }
+    if contains(&l.stats, point) {
+        return Some(Hit::Stats);
+    }
+    if contains(&l.stats_toggle, point) {
+        return Some(Hit::StatsToggle);
+    }
     if contains(&l.auto_start, point) {
         return Some(Hit::AutoStart);
     }
@@ -3055,6 +3138,7 @@ fn focus_rect(state: &State, client: RECT, hit: Hit) -> Option<RECT> {
         Hit::TrToggle => l.tr_toggle,
         Hit::TrTarget => l.tr_target,
         Hit::AutoStart => l.auto_start,
+        Hit::StatsToggle => l.stats_toggle,
         Hit::Done => l.done,
         _ => return None,
     })
@@ -3388,6 +3472,7 @@ fn advance_anim(state: &mut State) {
         state.gif_enabled,
         state.translate_enabled,
         state.auto_start,
+        state.stats_enabled,
     ];
     let mut busy = false;
     let k = 1.0 - (-dt * 22.0).exp();
@@ -3438,6 +3523,13 @@ fn toggle_translate(state: &mut State) {
 fn toggle_auto_start(state: &mut State) {
     state.auto_start = !state.auto_start;
     crate::apply_auto_start(state.parent, state.auto_start);
+    start_anim(state.hwnd);
+}
+
+/// 开/关活动统计：起停采集线程、落盘，开关本身也会动画
+fn toggle_stats(state: &mut State) {
+    state.stats_enabled = !state.stats_enabled;
+    crate::apply_stats_enabled(state.stats_enabled);
     start_anim(state.hwnd);
 }
 
@@ -3903,6 +3995,15 @@ unsafe extern "system" fn dialog_proc(
                     crate::update::check(state.parent);
                     return 0;
                 }
+                Some(Hit::Stats) => {
+                    let dark = !crate::theme::taskbar_is_light();
+                    crate::stats_ui::open(dark, crate::stats_snapshot());
+                    return 0;
+                }
+                Some(Hit::StatsToggle) => {
+                    toggle_stats(state);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 None => {}
             }
             0
@@ -4296,6 +4397,7 @@ unsafe extern "system" fn dialog_proc(
                     Hit::GifHotkey => state.capture = 3,
                     Hit::TrToggle => toggle_translate(state),
                     Hit::AutoStart => toggle_auto_start(state),
+                    Hit::StatsToggle => toggle_stats(state),
                     Hit::Done => {
                         DestroyWindow(hwnd);
                         return 0;

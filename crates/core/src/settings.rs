@@ -36,6 +36,10 @@ pub struct Settings {
     pub auto_start: bool,
     /// 网速悬停时的「进程明细」：关着就完全不碰 ETW / 不提权
     pub netproc_enabled: bool,
+    /// 活动统计（键鼠 / 历史 / 应用使用）：默认关，关着不起采集线程、不建库
+    pub stats_enabled: bool,
+    /// 应用排行里不显示的程序（exe 名，小写；分号分隔存 ini）
+    pub stats_exclude: Vec<String>,
     /// 截图功能开关：关掉后菜单不显示、热键不注册
     pub shot_enabled: bool,
     /// 取字 / OCR 开关（默认关，开了才注册热键、截图工具栏才出现「OCR」）
@@ -122,6 +126,8 @@ impl Default for Settings {
             ai_workbuddy_ai: true,
             auto_start: false,
             netproc_enabled: false,
+            stats_enabled: false,
+            stats_exclude: Vec::new(),
             shot_enabled: true,
             ocr_enabled: false,
             shot_hotkey: "Ctrl+Shift+A".to_string(),
@@ -200,6 +206,14 @@ impl Settings {
                 "AiWorkBuddyAi" => settings.ai_workbuddy_ai = parse_bool(value),
                 "AutoStart" => settings.auto_start = parse_bool(value),
                 "NetProc" => settings.netproc_enabled = parse_bool(value),
+                "StatsEnabled" => settings.stats_enabled = parse_bool(value),
+                "StatsExclude" => {
+                    settings.stats_exclude = value
+                        .split(';')
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
                 "ShotEnabled" => settings.shot_enabled = parse_bool(value),
                 "OcrEnabled" => settings.ocr_enabled = parse_bool(value),
                 "ShotHotkey" => {
@@ -362,6 +376,8 @@ impl Settings {
         out.push_str(&format!("AiWorkBuddyAi={}\n", self.ai_workbuddy_ai));
         out.push_str(&format!("AutoStart={}\n", self.auto_start));
         out.push_str(&format!("NetProc={}\n", self.netproc_enabled));
+        out.push_str(&format!("StatsEnabled={}\n", self.stats_enabled));
+        out.push_str(&format!("StatsExclude={}\n", self.stats_exclude.join(";")));
         out.push_str(&format!("ShotEnabled={}\n", self.shot_enabled));
         out.push_str(&format!("OcrEnabled={}\n", self.ocr_enabled));
         out.push_str(&format!("ShotHotkey={}\n", self.shot_hotkey));
