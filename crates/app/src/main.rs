@@ -1788,9 +1788,6 @@ fn show_menu(hwnd: HWND) {
         rows.push(menu::Entry::item(ID_NETPROC_RETRY, "重新连接进程明细"));
     }
     rows.push(menu::Entry::separator());
-    if ai {
-        rows.push(menu::Entry::item(ID_HISTORY, "Token 用量历史…"));
-    }
     rows.push(menu::Entry::item(ID_SETTINGS, "设置…"));
     rows.push(menu::Entry::separator());
     if panel.settings.shot_enabled {
@@ -1836,9 +1833,6 @@ fn handle_command(hwnd: HWND, command: usize) {
             ID_GAUGE_MEMORY => panel.set_gauge("mem"),
             ID_GAUGE_AI => panel.set_gauge("ai"),
             ID_GAUGE_NONE => panel.set_gauge("none"),
-            ID_HISTORY => {
-                history_ui::open(hwnd);
-            }
             ID_NETPROC => {
                 let enabled = !panel.settings.netproc_enabled;
                 panel.settings.netproc_enabled = enabled;
@@ -1857,6 +1851,11 @@ fn handle_command(hwnd: HWND, command: usize) {
             ID_SETTINGS => {
                 let settings = panel.settings.clone();
                 settings_ui::open(hwnd, &settings);
+            }
+            // `netspeed --history`：直接停在「用量历史」标签
+            ID_HISTORY => {
+                let settings = panel.settings.clone();
+                settings_ui::open_at(hwnd, &settings, 2);
             }
             ID_SHOT => {
                 shot::request(hwnd);

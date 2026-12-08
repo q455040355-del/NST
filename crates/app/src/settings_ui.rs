@@ -497,6 +497,12 @@ struct State {
     tab: usize,
     /// 活动统计面板（第一次切过去才建，没开统计就不用去碰库）
     stats: Option<Box<crate::stats_ui::Panel>>,
+    /// 用量历史面板（同理，切过去才加载）
+    history: Option<Box<crate::history_ui::Embed>>,
+    /// 标签切换动效：0 = 刚切到，1 = 到位
+    tab_anim: f32,
+    /// 切换方向：+1 往右滑，-1 往左滑
+    tab_dir: f32,
     /// 开关滑块位置（0 = 关，1 = 开）；按下标是 SW_* 那一套
     sw: [f32; 7],
     /// 翻译区块的「展开度」：0 = 收起，1 = 完全展开
@@ -1014,22 +1020,6 @@ fn stats_viewport(state: &State, client: RECT) -> (f32, f32) {
     (scale, top)
 }
 
-/// 统计页整块换成它的纸色，免得中间露出设置窗的底色、看着像断了一截
-unsafe fn paint_stats_backdrop(dc: HDC, state: &State, client: RECT) {
-    let dark = !crate::theme::taskbar_is_light();
-    let paper = crate::stats_ui::Palette::for_dark(dark).paper;
-    let header = (64.0 * state.scale).round() as i32;
-    let brush = CreateSolidBrush(paper);
-    let rect = RECT {
-        left: 0,
-        top: header,
-        right: client.right,
-        bottom: client.bottom,
-    };
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush as *mut _);
-}
-
 /// 把统计面板画进设置窗的后缓冲
 unsafe fn draw_stats_panel(dc: HDC, state: &mut State, client: RECT) {
     let Some(panel) = state.stats.as_ref() else {
@@ -1038,16 +1028,48 @@ unsafe fn draw_stats_panel(dc: HDC, state: &mut State, client: RECT) {
     let (scale, top) = stats_viewport(state, client);
     let dark = !crate::theme::taskbar_is_light();
     let saved = SaveDC(dc);
-    // 注意顺序：裁剪矩形吃的是「逻辑坐标」，必须在改视口原点之前设，
-    // 否则最终设备坐标会再加一次偏移（第一版就是这么错的，内容整体往下掉了 80px）
+    // 顺序要紧：裁剪矩形吃的是逻辑坐标，必须在改视口原点之前设
     IntersectClipRect(dc, 0, top.round() as i32, client.right, client.bottom);
+    let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * scale).round() as i32;
     SetViewportOrgEx(
         dc,
-        0,
+        slide,
         (top - crate::stats_ui::MASTHEAD * scale).round() as i32,
         std::ptr::null_mut(),
     );
-    panel.paint(dc, scale, dark);
+    panel.paint(dc, scale, dark, Some(crate::theme::ui().surface));
+    RestoreDC(dc, saved);
+}
+
+/// 把「用量历史」画进设置窗的后缓冲。
+///
+/// 它自己那套版式顶部有一行标题和关闭/最小化按钮——嵌进来以后这些由设置窗负责，
+/// 所以把顶部 56px 推到裁剪区外面，剩下的范围药丸、图表、明细表照原样画。
+unsafe fn draw_history_panel(dc: HDC, state: &mut State, client: RECT) {
+    let header = (64.0 * state.scale).round() as i32;
+    let top_gap = (56.0 * state.scale).round() as i32;
+    let width = client.right;
+    let height = client.bottom - header + top_gap;
+    let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * state.scale).round() as i32;
+
+    // 先刷底色，滑入时不会露出上一页
+    let brush = CreateSolidBrush(crate::theme::ui().surface);
+    let rect = RECT {
+        left: 0,
+        top: header,
+        right: client.right,
+        bottom: client.bottom,
+    };
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush as *mut _);
+
+    let Some(embed) = state.history.as_mut() else {
+        return;
+    };
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, 0, header, client.right, client.bottom);
+    SetViewportOrgEx(dc, slide, header - top_gap, std::ptr::null_mut());
+    embed.paint(dc, width, height, state.scale);
     RestoreDC(dc, saved);
 }
 
@@ -1105,7 +1127,7 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
 
     // 标签条：显示设置 / 活动统计（原来这里只有一行标题）
     let mut tx = pad + p.s(4.0);
-    for (index, label) in ["显示设置", "活动统计"].iter().enumerate() {
+    for (index, label) in ["显示设置", "活动统计", "用量历史"].iter().enumerate() {
         let active = state.tab == index;
         let hovered = state.hover == Some(Hit::Tab(index));
         let tab_w = p.s(120.0);
@@ -1158,9 +1180,15 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
     // 顶部分割线
     p.fill(0, p.s(64.0), client.right, p.s(65.0), c.border);
 
+    // 用量历史标签页：整块交给历史面板画
+    if state.tab == 2 {
+        draw_history_panel(dc, state, client);
+        BitBlt(hdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+        return;
+    }
+
     // 活动统计标签页：整块交给统计面板画，设置自己的内容和页脚都不画
     if state.tab == 1 {
-        paint_stats_backdrop(dc, state, client);
         draw_stats_panel(dc, state, client);
         BitBlt(hdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
         return;
@@ -2906,6 +2934,9 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
             hwnd: std::ptr::null_mut(),
             tab,
             stats: None,
+            history: None,
+            tab_anim: 1.0,
+            tab_dir: 1.0,
             sw: [
                 if settings.ai_enabled { 1.0 } else { 0.0 },
                 if settings.shot_enabled { 1.0 } else { 0.0 },
@@ -2928,6 +2959,8 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
             (*state).stats = Some(Box::new(crate::stats_ui::Panel::new(
                 crate::stats_snapshot(),
             )));
+        } else if (*state).tab == 2 {
+            (*state).history = Some(Box::new(crate::history_ui::Embed::new()));
         }
 
         let hwnd = CreateWindowExW(
@@ -2998,6 +3031,34 @@ pub unsafe fn preview_png(path: &str) -> bool {
             DispatchMessageW(&message);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // NST_SETTINGS_ANIM=0.4：把标签切换动效停在半路，用来核对滑入的样子
+    if let Ok(v) = std::env::var("NST_SETTINGS_ANIM") {
+        if let Ok(t) = v.trim().parse::<f32>() {
+            let state = state_of(hwnd);
+            if !state.is_null() {
+                (*state).tab_anim = t.clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    // 历史标签的数据是后台加载的，预览时等它到齐（最多 4 秒）
+    {
+        let state = state_of(hwnd);
+        if !state.is_null() && (*state).tab == 2 {
+            for _ in 0..80 {
+                if let Some(embed) = (*state).history.as_mut() {
+                    embed.pump();
+                    if !embed.is_loading() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
     }
 
     // NST_SETTINGS_HOVER=x,y：把面板的鼠标位置设到某处，用来核对悬停提示
@@ -3080,7 +3141,7 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     let tab_w = s(120.0, state.scale);
     let tab_left = s(24.0, state.scale);
     if point.y >= s(18.0, state.scale) && point.y <= s(52.0, state.scale) {
-        for index in 0..2usize {
+        for index in 0..3usize {
             let x = tab_left + index as i32 * (tab_w + s(6.0, state.scale));
             if point.x >= x && point.x <= x + tab_w {
                 return Some(Hit::Tab(index));
@@ -3593,6 +3654,26 @@ fn advance_anim(state: &mut State) {
         state.ai_open = goal;
     }
 
+    // 标签切换的滑入
+    if state.tab_anim < 1.0 {
+        state.tab_anim += (1.0 - state.tab_anim) * (1.0 - (-dt * 26.0).exp());
+        if 1.0 - state.tab_anim < 0.01 {
+            state.tab_anim = 1.0;
+        } else {
+            busy = true;
+        }
+    }
+
+    // 「用量历史」标签：把后台加载的数据抽进来，没齐就继续跑动画线程
+    if state.tab == 2 {
+        if let Some(embed) = state.history.as_mut() {
+            embed.pump();
+            if embed.is_loading() {
+                busy = true;
+            }
+        }
+    }
+
     ANIM_ACTIVE.store(busy, Ordering::Relaxed);
     unsafe {
         InvalidateRect(state.hwnd, std::ptr::null(), 0);
@@ -3618,16 +3699,30 @@ fn switch_tab(state: &mut State, tab: usize) {
     if state.tab == tab {
         return;
     }
+    // 往右切就向右滑，往左切就向左滑
+    state.tab_dir = if tab > state.tab { 1.0 } else { -1.0 };
+    state.tab_anim = 0.0;
     state.tab = tab;
-    if tab == 1 && state.stats.is_none() {
-        state.stats = Some(Box::new(crate::stats_ui::Panel::new(crate::stats_snapshot())));
-    } else if tab == 1 {
-        if let Some(panel) = state.stats.as_mut() {
-            panel.refresh();
+    match tab {
+        1 => {
+            if state.stats.is_none() {
+                state.stats = Some(Box::new(crate::stats_ui::Panel::new(crate::stats_snapshot())));
+            } else if let Some(panel) = state.stats.as_mut() {
+                panel.refresh();
+            }
         }
+        2 => {
+            if state.history.is_none() {
+                state.history = Some(Box::new(crate::history_ui::Embed::new()));
+            }
+        }
+        _ => {}
     }
     state.scroll = 0;
     start_anim(state.hwnd);
+    unsafe {
+        InvalidateRect(state.hwnd, std::ptr::null(), 0);
+    }
 }
 
 fn toggle_auto_start(state: &mut State) {
@@ -3811,7 +3906,7 @@ unsafe extern "system" fn dialog_proc(
             // 标签条要能点，不能当成标题栏拖动（否则点「活动统计」只会拖动窗口）
             let tab_w = s(120.0, (*state).scale);
             let tab_left = s(24.0, (*state).scale);
-            let tab_right = tab_left + 2 * tab_w + s(6.0, (*state).scale);
+            let tab_right = tab_left + 3 * tab_w + s(6.0, (*state).scale);
             let in_tabs = point.y >= s(16.0, (*state).scale)
                 && point.y <= s(56.0, (*state).scale)
                 && point.x >= tab_left
@@ -3853,6 +3948,21 @@ unsafe extern "system" fn dialog_proc(
                     state.scroll = next;
                     state.hover = None;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
+
+            // 用量历史：柱子上的悬停高亮
+            if state.tab == 2 {
+                let header = (64.0 * state.scale).round() as i32;
+                let top_gap = (56.0 * state.scale).round() as i32;
+                let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * state.scale).round() as i32;
+                let ex = point.x - slide;
+                let ey = point.y - (header - top_gap);
+                if let Some(embed) = state.history.as_mut() {
+                    if embed.hover(ex, ey) {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }
@@ -4063,6 +4173,35 @@ unsafe extern "system" fn dialog_proc(
                 }
             }
 
+            // 用量历史标签页：点击换成它自己的像素坐标
+            if state.tab == 2 {
+                if point.y as f32 <= 64.0 * state.scale {
+                    match hit_test(state, client, point) {
+                        Some(Hit::Close) | Some(Hit::Done) => {
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        Some(Hit::Tab(index)) => {
+                            switch_tab(state, index);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                let header = (64.0 * state.scale).round() as i32;
+                let top_gap = (56.0 * state.scale).round() as i32;
+                let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * state.scale).round() as i32;
+                let ex = point.x - slide;
+                let ey = point.y - (header - top_gap);
+                if let Some(embed) = state.history.as_mut() {
+                    if embed.click(ex, ey) {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                return 0;
+            }
+
             // 活动统计标签页：点击先交给统计面板（坐标换算成面板逻辑坐标）
             if state.tab == 1 {
                 let (scale, top) = stats_viewport(state, client);
@@ -4091,11 +4230,6 @@ unsafe extern "system" fn dialog_proc(
                 match outcome {
                     crate::stats_ui::Outcome::Idle => {}
                     crate::stats_ui::Outcome::Repaint => {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    crate::stats_ui::Outcome::ShowSettings => {
-                        // 统计页右上角那个「统计设置」就是切回第一个标签
-                        switch_tab(state, 0);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }

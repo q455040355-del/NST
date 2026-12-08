@@ -193,6 +193,89 @@ struct State {
     plot: RECT,
 }
 
+/// 一份空的界面状态（开窗和内嵌都用它）
+fn fresh_state() -> State {
+    // 上次看的是哪个区间 / 来源：存在同目录的小文件里
+    let (saved_range, saved_sources) = prefs();
+    // 设置里没勾的来源，历史窗口里不出现（也不统计）
+    let settings = netspeed_core::Settings::load();
+    State {
+    records: Vec::new(),
+    // 上次看的是哪个区间 / 来源：存在同目录的小文件里（不写 settings.ini，
+    // 免得和面板那份配置互相覆盖）
+    range: saved_range,
+    loading: true,
+    days: Vec::new(),
+    stack: Vec::new(),
+    from_day: 0,
+    to_day: 0,
+    spring: Spring::new(SPRING_RESPONSE, SPRING_DAMPING),
+    from_heights: Vec::new(),
+    to_heights: Vec::new(),
+    now_heights: Vec::new(),
+    from_stack: Vec::new(),
+    to_stack: Vec::new(),
+    now_stack: Vec::new(),
+    previous: std::collections::HashMap::new(),
+    max_from: 1.0,
+    max_to: 1.0,
+    max_now: 1.0,
+    animating: false,
+    animation_elapsed: 0.0,
+    last_tick: std::time::Instant::now(),
+    loader: None,
+    canvas: std::ptr::null_mut(),
+    pill_rects: Vec::new(),
+    sources: [
+    saved_sources & 0b00_0001 != 0,
+    saved_sources & 0b00_0010 != 0,
+    saved_sources & 0b00_0100 != 0,
+    saved_sources & 0b00_1000 != 0,
+    saved_sources & 0b01_0000 != 0,
+    saved_sources & 0b10_0000 != 0,
+    ],
+    available: [
+    settings.ai_opencode,
+    settings.ai_dsh,
+    settings.ai_workbuddy,
+    settings.ai_workbuddy_ai,
+    settings.ai_claude,
+    settings.ai_codex,
+    ],
+    source_rects: Vec::new(),
+    close_rect: RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    },
+    minimize_rect: RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    },
+    scroll: 0,
+    table_bar: None,
+    table_drag: false,
+    chart_rect: RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    },
+    hourly: false,
+    full_dirty: true,
+    hover: None,
+    plot: RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    },
+    }
+}
+
 pub fn open(_parent: HWND) {
     unsafe {
         if let Some(existing) = find_existing() {
@@ -253,84 +336,8 @@ pub fn open(_parent: HWND) {
         let left = work.left + ((work.right - work.left) - width).max(0) / 2;
         let top = (work.top + ((work.bottom - work.top) - height) / 3).max(work.top);
 
-        let (saved_range, saved_sources) = prefs();
-        // 设置里没勾的来源，历史窗口里不出现（也不统计）
-        let settings = netspeed_core::Settings::load();
-        let state = Box::into_raw(Box::new(State {
-            records: Vec::new(),
-            // 上次看的是哪个区间 / 来源：存在同目录的小文件里（不写 settings.ini，
-            // 免得和面板那份配置互相覆盖）
-            range: saved_range,
-            loading: true,
-            days: Vec::new(),
-            stack: Vec::new(),
-            from_day: 0,
-            to_day: 0,
-            spring: Spring::new(SPRING_RESPONSE, SPRING_DAMPING),
-            from_heights: Vec::new(),
-            to_heights: Vec::new(),
-            now_heights: Vec::new(),
-            from_stack: Vec::new(),
-            to_stack: Vec::new(),
-            now_stack: Vec::new(),
-            previous: std::collections::HashMap::new(),
-            max_from: 1.0,
-            max_to: 1.0,
-            max_now: 1.0,
-            animating: false,
-            animation_elapsed: 0.0,
-            last_tick: std::time::Instant::now(),
-            loader: None,
-            canvas: std::ptr::null_mut(),
-            pill_rects: Vec::new(),
-            sources: [
-                saved_sources & 0b00_0001 != 0,
-                saved_sources & 0b00_0010 != 0,
-                saved_sources & 0b00_0100 != 0,
-                saved_sources & 0b00_1000 != 0,
-                saved_sources & 0b01_0000 != 0,
-                saved_sources & 0b10_0000 != 0,
-            ],
-            available: [
-                settings.ai_opencode,
-                settings.ai_dsh,
-                settings.ai_workbuddy,
-                settings.ai_workbuddy_ai,
-                settings.ai_claude,
-                settings.ai_codex,
-            ],
-            source_rects: Vec::new(),
-            close_rect: RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-            minimize_rect: RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-            scroll: 0,
-            table_bar: None,
-            table_drag: false,
-            chart_rect: RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-            hourly: false,
-            full_dirty: true,
-            hover: None,
-            plot: RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-        }));
+        let state = Box::into_raw(Box::new(fresh_state()));
+
 
         let hwnd = CreateWindowExW(
             0,
@@ -501,6 +508,186 @@ fn start_loading(hwnd: HWND) {
             PostMessageW(handle as HWND, WM_APP_HISTORY_READY, 0, 0);
         }
     });
+}
+
+// ---------------------------------------------------------------- 内嵌到设置窗
+
+/// 「用量历史」嵌进设置窗时的一整套状态：自己加载数据、自己画、自己处理点击。
+///
+/// 和独立窗口的区别只有三点：不起窗口、不跑动画线程（柱子直接到位）、
+/// 右上角的关闭/最小化不画（那是窗口自己的事）。
+pub struct Embed {
+    state: State,
+    rx: Option<Receiver<Vec<UsageRecord>>>,
+    /// 两批数据都到齐了
+    done: bool,
+    size: (i32, i32),
+}
+
+impl Embed {
+    pub fn new() -> Self {
+        let mut state = fresh_state();
+        state.loading = true;
+        Self {
+            state,
+            rx: None,
+            done: false,
+            size: (0, 0),
+        }
+    }
+
+    /// 每个时间片调一次：第一次会起加载线程，之后把到的数据抽进来
+    pub fn pump(&mut self) {
+        if self.rx.is_none() && !self.done {
+            let (tx, rx) = channel::<Vec<UsageRecord>>();
+            std::thread::spawn(move || {
+                // 和独立窗口同一套顺序：先 OpenCode（快），再文件来源（慢）
+                let _ = tx.send(history::load_opencode());
+                let _ = tx.send(history::load_files_only(400));
+            });
+            self.rx = Some(rx);
+        }
+        let mut got = false;
+        if let Some(rx) = self.rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(mut records) => {
+                        if self.state.records.is_empty() {
+                            self.state.records = records;
+                            self.state.loading = true;
+                        } else {
+                            self.state.records.append(&mut records);
+                            self.state.loading = false;
+                            self.done = true;
+                        }
+                        recalc(&mut self.state);
+                        got = true;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if got {
+            settle(&mut self.state);
+        }
+    }
+
+    /// 画进宿主的 DC（坐标从 0,0 开始，尺寸自己知道）
+    pub unsafe fn paint(&mut self, dc: HDC, width: i32, height: i32, scale: f32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if self.size != (width, height) {
+            self.size = (width, height);
+            settle(&mut self.state);
+        }
+        let p = Painter {
+            ui: crate::theme::ui(),
+            dc,
+            width,
+            height,
+            scale,
+            aa: crate::aa::Canvas::new(dc),
+        };
+        unsafe {
+            draw_all(&p, &mut self.state);
+        }
+    }
+
+    /// 点了哪儿（坐标是面板自己的像素）。返回是否需要重画。
+    pub fn click(&mut self, x: i32, y: i32) -> bool {
+        for (slot, rect) in self.state.source_rects.clone() {
+            if x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom {
+                if slot == 0 {
+                    for (index, on) in self.state.available.iter().enumerate() {
+                        if *on {
+                            self.state.sources[index] = true;
+                        }
+                    }
+                } else {
+                    let index = slot - 1;
+                    self.state.sources[index] = !self.state.sources[index];
+                    let any = self
+                        .state
+                        .available
+                        .iter()
+                        .enumerate()
+                        .any(|(index, on)| *on && self.state.sources[index]);
+                    if !any {
+                        for (index, on) in self.state.available.iter().enumerate() {
+                            if *on {
+                                self.state.sources[index] = true;
+                            }
+                        }
+                    }
+                }
+                save_prefs(self.state.range, self.state.sources);
+                recalc(&mut self.state);
+                settle(&mut self.state);
+                return true;
+            }
+        }
+        for (index, rect) in self.state.pill_rects.iter().enumerate() {
+            if x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom {
+                if self.state.range != index {
+                    self.state.range = index;
+                    save_prefs(self.state.range, self.state.sources);
+                    recalc(&mut self.state);
+                    settle(&mut self.state);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 数据还在加载？
+    pub fn is_loading(&self) -> bool {
+        !self.done
+    }
+
+    /// 鼠标悬停：返回是否需要重画（柱子上的高亮带和提示卡）
+    pub fn hover(&mut self, x: i32, y: i32) -> bool {
+        let plot = self.state.plot;
+        let next = if x >= plot.left
+            && x <= plot.right
+            && y >= plot.top
+            && y <= plot.bottom
+            && !self.state.days.is_empty()
+        {
+            let metrics = bar_metrics(
+                (plot.right - plot.left).max(1),
+                self.state.days.len(),
+                plot.left,
+            );
+            let mut found = None;
+            for index in 0..self.state.days.len() {
+                let (left, right) = bar_edges(plot.left, index, &metrics);
+                if x >= left && x <= right {
+                    found = Some(index);
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if self.state.hover != next {
+            self.state.hover = next;
+            return true;
+        }
+        false
+    }
+}
+
+/// 动画到位：面板里没有动画线程，柱子直接长到终点
+fn settle(state: &mut State) {
+    state.now_heights = state.to_heights.clone();
+    state.now_stack = state.to_stack.clone();
+    state.max_now = state.max_to;
+    state.animating = false;
+    state.spring.value = 1.0;
+    state.spring.velocity = 0.0;
 }
 
 /// 离屏渲染历史窗口到 PNG（NST_HISTORY_PREVIEW，改图表布局时做像素比对）

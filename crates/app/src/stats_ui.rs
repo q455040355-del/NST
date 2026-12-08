@@ -708,8 +708,7 @@ fn hour_keys_of(keys: &[u32; 256]) -> [u32; 256] {
 const NAV_W: [f32; 3] = [40.0, 66.0, 66.0];
 const NAV_GAP: f32 = 22.0;
 /// 右上角两个文字按钮（x 区间，y 固定 70..94）
-const ACT_SETTINGS: (f32, f32) = (W - MARGIN - 72.0, W - MARGIN);
-const ACT_PAUSE: (f32, f32) = (W - MARGIN - 72.0 - 16.0 - 72.0, W - MARGIN - 72.0 - 16.0);
+const ACT_PAUSE: (f32, f32) = (W - MARGIN - 72.0, W - MARGIN);
 /// 第三页左栏底部的「导出 CSV」按钮
 const EXPORT_RECT: (f32, f32) = (MARGIN, MARGIN + 150.0);
 const EXPORT_Y: (f32, f32) = (404.0, 434.0);
@@ -727,6 +726,8 @@ struct Painter<'a> {
     pal: &'a Palette,
     f: &'a Fonts,
     scale: f32,
+    /// 页面底色：单独开窗时是纸色，嵌进设置窗时用设置窗的底色
+    paper: u32,
 }
 
 impl<'a> Painter<'a> {
@@ -810,7 +811,7 @@ const TABS: [&str; 3] = ["键鼠", "活动历史", "应用使用"];
 
 unsafe fn chrome(p: &Painter, snap: &Snapshot, page: usize, recording: bool, toast: Option<&str>) {
     let pal = p.pal;
-    p.fill(0.0, 0.0, W, H, pal.paper);
+    p.fill(0.0, 0.0, W, H, p.paper);
 
     // 报头
     p.text(p.f.mast, pal.ink, "活动统计", MARGIN, 14.0, 220.0, 34.0, 0);
@@ -863,16 +864,6 @@ unsafe fn chrome(p: &Painter, snap: &Snapshot, page: usize, recording: bool, toa
         ACT_PAUSE.0,
         72.0,
         ACT_PAUSE.1 - ACT_PAUSE.0,
-        20.0,
-        2,
-    );
-    p.text(
-        p.f.small,
-        pal.ink2,
-        "统计设置",
-        ACT_SETTINGS.0,
-        72.0,
-        ACT_SETTINGS.1 - ACT_SETTINGS.0,
         20.0,
         2,
     );
@@ -1184,7 +1175,7 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot, hover: Option<(f32, f32)>)
                 ((count as f32 / peak as f32) * 4.0).ceil().clamp(1.0, 4.0) as u8
             };
             p.fill(kx, ky, kw, key_h, p.level_color(level));
-            let fg = if level >= 3 { pal.paper } else { pal.ink2 };
+            let fg = if level >= 3 { p.paper } else { pal.ink2 };
             p.text(p.f.tiny, fg, label, kx, ky, kw, key_h, 1);
             if let Some((hx, hy)) = hover {
                 if hx >= kx && hx <= kx + kw && hy >= ky && hy <= ky + key_h {
@@ -1394,7 +1385,7 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot, hover: Option<(f32, f32)>)
         if ty + th > 400.0 {
             ty = ky - th - 4.0;
         }
-        p.fill(tx, ty, tw, th, pal.paper);
+        p.fill(tx, ty, tw, th, p.paper);
         p.fill(tx, ty, tw, 1.0, pal.rule);
         p.fill(tx, ty + th - 1.0, tw, 1.0, pal.rule);
         p.fill(tx, ty, 1.0, th, pal.rule);
@@ -1919,6 +1910,7 @@ pub fn paint(
     recording: bool,
     toast: Option<&str>,
     hover: Option<(f32, f32)>,
+    bg: Option<u32>,
 ) {
     let pal = Palette::for_dark(dark);
     let fonts = Fonts::create(scale);
@@ -1927,6 +1919,7 @@ pub fn paint(
         pal: &pal,
         f: &fonts,
         scale,
+        paper: bg.unwrap_or(pal.paper),
     };
     unsafe {
         chrome(&p, snap, page, recording, toast);
@@ -1976,7 +1969,6 @@ pub fn paint(
 enum Action {
     Tab(usize),
     ToggleRecording,
-    OpenSettings,
     ExportCsv,
     Range(Range),
     /// 右键某个应用：加/减排除名单
@@ -1992,8 +1984,6 @@ pub enum Outcome {
     Idle,
     /// 需要重画
     Repaint,
-    /// 点了「统计设置」：宿主应该切回设置页
-    ShowSettings,
 }
 
 /// 活动统计面板。
@@ -2030,7 +2020,7 @@ impl Panel {
     }
 
     /// 画在 (0,0)，占 W×H 逻辑像素。偏移和裁剪由调用方设置。
-    pub fn paint(&self, dc: HDC, scale: f32, dark: bool) {
+    pub fn paint(&self, dc: HDC, scale: f32, dark: bool, bg: Option<u32>) {
         paint(
             dc,
             scale,
@@ -2040,6 +2030,7 @@ impl Panel {
             self.recording,
             self.toast.as_deref(),
             self.hover,
+            bg,
         );
     }
 
@@ -2076,8 +2067,6 @@ impl Panel {
                 self.snap.excluded.clear();
                 Outcome::Repaint
             }
-            // 「统计设置」：面板内的按钮，但切页归宿主管
-            Some(Action::OpenSettings) => Outcome::ShowSettings,
             Some(Action::ExcludeApp(_)) | None => Outcome::Idle,
         }
     }
@@ -2102,9 +2091,6 @@ impl Panel {
 /// 面板自身的点击命中（坐标已是面板逻辑坐标）
 fn hit(panel: &Panel, x: f32, y: f32) -> Option<Action> {
     if (70.0..96.0).contains(&y) {
-        if x >= ACT_SETTINGS.0 && x <= ACT_SETTINGS.1 {
-            return Some(Action::OpenSettings);
-        }
         if x >= ACT_PAUSE.0 && x <= ACT_PAUSE.1 {
             return Some(Action::ToggleRecording);
         }
@@ -2198,7 +2184,7 @@ impl Offscreen {
                 return None;
             }
             SelectObject(dc, bitmap as HGDIOBJ);
-            paint(dc, scale, dark, page, snap, true, None, None);
+            paint(dc, scale, dark, page, snap, true, None, None, None);
             Some(Self {
                 dc,
                 bitmap,
