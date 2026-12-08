@@ -1200,6 +1200,9 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
     if state.tab == 2 {
         draw_history_panel(dc, state, client);
         BitBlt(hdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+        if let Some(start) = frame_start {
+            crate::debug_log(&format!("settings tab2 frame {}us", start.elapsed().as_micros()));
+        }
         return;
     }
 
@@ -3069,6 +3072,25 @@ pub unsafe fn preview_png(path: &str) -> bool {
             DispatchMessageW(&message);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // NST_SETTINGS_ANIMATE=1：模拟点一次「7 天」，跑 0.5 秒动画，用来量帧开销
+    if std::env::var("NST_SETTINGS_ANIMATE").is_ok() {
+        let state = state_of(hwnd);
+        if !state.is_null() {
+            if let Some(embed) = (*state).history.as_mut() {
+                embed.click_range(2);
+            }
+            start_anim(hwnd);
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_millis(600) {
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
 
     // NST_SETTINGS_SCROLL=3：把用量明细表滚到第 N 行，用来核对滚动

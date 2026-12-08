@@ -29,6 +29,10 @@ use crate::theme::{ui_face, wide};
 const CLASS_NAME: &str = "NetSpeedTaskbarRs.History";
 const CANVAS_CLASS: &str = "NetSpeedTaskbarRs.HistoryCanvas";
 
+thread_local! {
+    static PAINT_LOG: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const WM_APP_HISTORY_READY: u32 = WM_APP + 30;
 const WM_APP_HISTORY_ANIM: u32 = WM_APP + 31;
 
@@ -524,6 +528,10 @@ pub struct Embed {
     size: (i32, i32),
     /// 上一次绘制用的缩放（滚动条命中测试要和它对齐）
     scale: f32,
+    /// 整页要重画（换区间、来了新数据、尺寸变了）
+    cache_dirty: bool,
+    /// 只有图表要重画（动画帧、悬停换列）
+    chart_dirty: bool,
 }
 
 impl Embed {
@@ -536,6 +544,8 @@ impl Embed {
             done: false,
             size: (0, 0),
             scale: 1.0,
+            cache_dirty: true,
+            chart_dirty: true,
         }
     }
 
@@ -564,6 +574,7 @@ impl Embed {
                             self.done = true;
                         }
                         recalc(&mut self.state);
+                        self.cache_dirty = true;
                         got = true;
                     }
                     Err(_) => break,
@@ -580,25 +591,64 @@ impl Embed {
         if width <= 0 || height <= 0 {
             return;
         }
-        self.scale = scale;
-        if self.size != (width, height) {
+        if self.size != (width, height) || (self.scale - scale).abs() > 0.001 {
             self.size = (width, height);
-            settle(&mut self.state);
+            self.scale = scale;
+            self.cache_dirty = true;
         }
+        self.scale = scale;
+
+        // 整页画进自己的缓存位图：动画帧只重画图表那一块，不然每帧都要重排文字和卡片，
+        // 60fps 根本跟不上（这就是之前卡顿的原因）
+        let Some(cache) = back_buffer(width, height) else {
+            return;
+        };
         let mut ui = crate::theme::ui();
-        // 嵌进设置窗时底色跟着设置页走（白），卡片靠描边和阴影区分
         ui.bg = ui.surface;
         let p = Painter {
             ui,
-            dc,
+            dc: cache,
             width,
             height,
             scale,
-            aa: crate::aa::Canvas::new(dc),
+            aa: crate::aa::Canvas::new(cache),
         };
-        unsafe {
+        let tracing = std::env::var("NST_TIMING").is_ok();
+        let t0 = std::time::Instant::now();
+        let full = self.cache_dirty;
+        if self.cache_dirty {
             draw_all(&p, &mut self.state);
+            self.cache_dirty = false;
+            self.chart_dirty = false;
+        } else if self.chart_dirty || self.state.animating {
+            draw_chart(&p, &mut self.state);
+            self.chart_dirty = false;
         }
+        BitBlt(dc, 0, 0, width, height, cache, 0, 0, SRCCOPY);
+        if tracing {
+            PAINT_LOG.with(|cell| {
+                let n = cell.get();
+                cell.set(n + 1);
+                if n < 40 {
+                    crate::debug_log(&format!(
+                        "embed paint#{n} {}us full={full} anim={}",
+                        t0.elapsed().as_micros(),
+                        self.state.animating
+                    ));
+                }
+            });
+        }
+    }
+
+    /// 预览用：直接换区间（模拟点药丸），用来量动画帧的开销
+    pub fn click_range(&mut self, index: usize) {
+        if self.state.range == index {
+            return;
+        }
+        self.state.range = index;
+        save_prefs(self.state.range, self.state.sources);
+        recalc(&mut self.state);
+        self.cache_dirty = true;
     }
 
     /// 点了哪儿（坐标是面板自己的像素）。返回是否需要重画。
@@ -630,6 +680,7 @@ impl Embed {
                 }
                 save_prefs(self.state.range, self.state.sources);
                 recalc(&mut self.state);
+                self.cache_dirty = true;
                 return true;
             }
         }
@@ -756,6 +807,7 @@ impl Embed {
         };
         if self.state.hover != next {
             self.state.hover = next;
+            self.chart_dirty = true;
             return true;
         }
         false
