@@ -1848,7 +1848,9 @@ fn handle_command(hwnd: HWND, command: usize) {
                 history_ui::open(hwnd);
             }
             ID_STATS => {
-                stats_ui::open(!theme::taskbar_is_light(), stats_snapshot());
+                // 活动统计现在是设置窗的第二个标签页
+                let settings = panel.settings.clone();
+                settings_ui::open_at(hwnd, &settings, 1);
             }
             ID_STATS_TOGGLE => {
                 panel.settings.stats_enabled = !panel.settings.stats_enabled;
@@ -2571,20 +2573,6 @@ fn date_label(now: i64) -> String {
     let weekday = ["周四", "周五", "周六", "周日", "周一", "周二", "周三"]
         [(days.rem_euclid(7)) as usize];
     format!("{y} 年 {m} 月 {d} 日 · {weekday}")
-}
-
-/// 打开设置窗（统计窗口的「统计设置」按钮也走这里）
-pub(crate) fn open_settings_window() {
-    unsafe {
-        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), std::ptr::null());
-        if hwnd.is_null() {
-            return;
-        }
-        if let Some(panel) = panel_mut(hwnd) {
-            let settings = panel.settings.clone();
-            settings_ui::open(hwnd, &settings);
-        }
-    }
 }
 
 /// 统计窗口的「暂停 / 开始记录」：改设置、落盘、起停采集线程

@@ -7,32 +7,21 @@
 //! 窗口代码（[`open`]）只负责建窗、双缓冲、命中测试。这样同一份绘制代码
 //! 既能给正式窗口用，也能在离屏 DIB 上渲染出来核对像素。
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
-    InvalidateRect, LineTo, MonitorFromPoint, MoveToEx, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, SRCCOPY, TRANSPARENT,
-};
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    LoadCursorW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOWNORMAL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE, WNDCLASSW, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_THICKFRAME, WS_VISIBLE,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, FillRect, GetDC, GetTextExtentPoint32W,
+    LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, TRANSPARENT,
 };
 
-pub const CLASS_NAME: &str = "NetSpeedTaskbarRs.Stats";
 
 /// 逻辑尺寸（96 DPI）。实际像素按 `scale` 放大。
-const W: f32 = 900.0;
-const H: f32 = 680.0;
+pub const W: f32 = 900.0;
+pub const H: f32 = 680.0;
+/// 页头（标题 + 日期 + 分隔线）占的高度；嵌进设置窗时这一条会被裁掉
+pub const MASTHEAD: f32 = 64.0;
 const MARGIN: f32 = 36.0;
 
 // ---------------------------------------------------------------- 配色
@@ -131,25 +120,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 版式是 900×680 逻辑像素。碰上 150% 缩放 + 1366×768 的笔记本，直接乘 1.5 就超出屏幕了，
-/// 所以按显示器工作区再压一道：宁可字小一点，也别让窗口一半在屏幕外。
-fn fit_scale(dpi_scale: f32) -> f32 {
-    unsafe {
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..std::mem::zeroed()
-        };
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut fit = dpi_scale;
-        if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
-            let work_w = (info.rcWork.right - info.rcWork.left).max(320) as f32;
-            let work_h = (info.rcWork.bottom - info.rcWork.top).max(240) as f32;
-            // 留一点边，别贴着屏幕沿
-            fit = fit.min(work_w / (W + 24.0)).min(work_h / (H + 24.0));
-        }
-        fit.clamp(0.55, dpi_scale.max(0.55))
-    }
-}
+
 
 fn make_font(face: &[u16], px: f32, weight: i32) -> HFONT {
     unsafe {
@@ -719,6 +690,24 @@ impl Snapshot {
 
 // ---------------------------------------------------------------- 绘制工具
 
+/// 页签的槽宽（命中测试和绘制共用）
+const NAV_W: [f32; 3] = [40.0, 66.0, 66.0];
+const NAV_GAP: f32 = 22.0;
+/// 右上角两个文字按钮（x 区间，y 固定 70..94）
+const ACT_SETTINGS: (f32, f32) = (W - MARGIN - 72.0, W - MARGIN);
+const ACT_PAUSE: (f32, f32) = (W - MARGIN - 72.0 - 16.0 - 72.0, W - MARGIN - 72.0 - 16.0);
+/// 第三页左栏底部的「导出 CSV」按钮
+const EXPORT_RECT: (f32, f32) = (MARGIN, MARGIN + 150.0);
+const EXPORT_Y: (f32, f32) = (404.0, 434.0);
+/// 历史页时间范围列表：第一行顶部与行高
+const RANGE_TOP: f32 = 128.0;
+const RANGE_ROW_H: f32 = 30.0;
+/// 应用排行：第一行顶部、行高、「已排除」提示那一行
+const APP_RANK_TOP: f32 = 128.0;
+const APP_RANK_H: f32 = 46.0;
+const APP_NOTICE_Y: (f32, f32) = (366.0, 390.0);
+
+
 struct Painter<'a> {
     dc: HDC,
     pal: &'a Palette,
@@ -825,7 +814,7 @@ unsafe fn chrome(p: &Painter, snap: &Snapshot, page: usize, recording: bool, toa
         p.f.small,
         pal.ink3,
         &format!("已记录 {} 天 · 全部本地", snap.streak_days),
-        W - MARGIN - 260.0,
+        W - MARGIN - 300.0,
         24.0,
         260.0,
         16.0,
@@ -1090,9 +1079,9 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
             let max = series.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1) as f32;
             let n = series.len();
             let step = left_w / n as f32;
+            let bw = (step - 2.0).clamp(1.0, 34.0);
             for (i, (_, v)) in series.iter().enumerate() {
                 let h = (*v as f32 / max) * bar_h;
-                let bw = (step - 2.0).max(1.0);
                 p.fill(
                     MARGIN + i as f32 * step,
                     bar_top + bar_h - h,
@@ -1893,24 +1882,9 @@ pub fn paint(
     }
 }
 
-// ---------------------------------------------------------------- 窗口
+// ---------------------------------------------------------------- 可嵌入的面板
 
-struct State {
-    pub page: usize,
-    pub dark: bool,
-    pub scale: f32,
-    pub back: HDC,
-    pub back_bitmap: HBITMAP,
-    pub width: i32,
-    pub height: i32,
-    pub snap: Snapshot,
-    /// 「暂停 / 开始记录」的中文状态，点了立刻改，不等下次查询
-    pub recording: bool,
-    /// 页脚临时提示（导出路径之类）
-    pub toast: Option<String>,
-}
-
-/// 点击命中
+/// 面板里的点击命中
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Tab(usize),
@@ -1924,23 +1898,107 @@ enum Action {
     ClearExclusions,
 }
 
-const NAV_W: [f32; 3] = [40.0, 66.0, 66.0];
-const NAV_GAP: f32 = 22.0;
-/// 右上角两个文字按钮（x 区间，y 固定 70..94）
-const ACT_SETTINGS: (f32, f32) = (W - MARGIN - 72.0, W - MARGIN);
-const ACT_PAUSE: (f32, f32) = (W - MARGIN - 72.0 - 16.0 - 72.0, W - MARGIN - 72.0 - 16.0);
-/// 第三页左栏底部的「导出今日 CSV」按钮
-const EXPORT_RECT: (f32, f32) = (MARGIN, MARGIN + 150.0);
-const EXPORT_Y: (f32, f32) = (404.0, 434.0);
-/// 历史页时间范围列表：第一行顶部与行高
-const RANGE_TOP: f32 = 128.0;
-const RANGE_ROW_H: f32 = 30.0;
-/// 应用排行：第一行顶部、行高、「已排除」提示那一行
-const APP_RANK_TOP: f32 = 128.0;
-const APP_RANK_H: f32 = 46.0;
-const APP_NOTICE_Y: (f32, f32) = (366.0, 390.0);
+/// 活动统计面板。
+///
+/// 它不建窗口——设置窗把它当作第二个标签页，负责给它一块区域和坐标变换。
+/// 这里只做两件事：画、处理点击。
+pub struct Panel {
+    pub page: usize,
+    pub snap: Snapshot,
+    pub toast: Option<String>,
+    pub recording: bool,
+}
 
-fn hit(state: &State, x: f32, y: f32) -> Option<Action> {
+impl Panel {
+    pub fn new(snap: Snapshot) -> Self {
+        let recording = snap.recording;
+        Self {
+            page: 0,
+            snap,
+            toast: None,
+            recording,
+        }
+    }
+
+    /// 重新取一次数（保留当前页和选中的范围）
+    pub fn refresh(&mut self) {
+        let range = self.snap.window.range;
+        self.snap = crate::stats_snapshot();
+        self.snap.window = crate::stats_window(range);
+        self.recording = self.snap.recording;
+    }
+
+    /// 画在 (0,0)，占 W×H 逻辑像素。偏移和裁剪由调用方设置。
+    pub fn paint(&self, dc: HDC, scale: f32, dark: bool) {
+        paint(
+            dc,
+            scale,
+            dark,
+            self.page,
+            &self.snap,
+            self.recording,
+            self.toast.as_deref(),
+        );
+    }
+
+    /// 左键。坐标是面板自己的逻辑坐标（0..W, 0..H）；返回是否需要重画。
+    pub fn click(&mut self, x: f32, y: f32) -> bool {
+        match hit(self, x, y) {
+            Some(Action::Tab(page)) => {
+                self.page = page;
+                self.toast = None;
+                true
+            }
+            Some(Action::ToggleRecording) => {
+                let next = !self.recording;
+                self.recording = next;
+                self.snap.recording = next;
+                crate::apply_stats_enabled(next);
+                self.toast = Some(if next {
+                    "已开始记录".to_string()
+                } else {
+                    "已暂停 · 暂停期间不累计".to_string()
+                });
+                true
+            }
+            Some(Action::ExportCsv) => {
+                self.toast = Some(crate::export_stats_csv(self.snap.window.range));
+                true
+            }
+            Some(Action::Range(range)) => {
+                self.snap.window = crate::stats_window(range);
+                true
+            }
+            Some(Action::ClearExclusions) => {
+                crate::clear_stats_exclusion();
+                self.snap.excluded.clear();
+                true
+            }
+            // 这个面板里没有「设置」和「关闭」——窗口归设置窗管
+            Some(Action::OpenSettings) | Some(Action::ExcludeApp(_)) => false,
+            None => false,
+        }
+    }
+
+    /// 右键：把排行里这一行的应用加进 / 移出排除名单
+    pub fn right_click(&mut self, x: f32, y: f32) -> bool {
+        let Some(Action::ExcludeApp(index)) = hit_app_row(self, x, y) else {
+            return false;
+        };
+        let apps = self.snap.visible_apps();
+        let Some((name, _, _)) = apps.get(index) else {
+            return false;
+        };
+        let name = name.clone();
+        crate::toggle_stats_exclusion(&name);
+        self.snap.excluded = crate::stats_excluded_list();
+        self.toast = Some(format!("已把「{name}」从排行里排除"));
+        true
+    }
+}
+
+/// 面板自身的点击命中（坐标已是面板逻辑坐标）
+fn hit(panel: &Panel, x: f32, y: f32) -> Option<Action> {
     if (70.0..96.0).contains(&y) {
         if x >= ACT_SETTINGS.0 && x <= ACT_SETTINGS.1 {
             return Some(Action::OpenSettings);
@@ -1956,7 +2014,7 @@ fn hit(state: &State, x: f32, y: f32) -> Option<Action> {
             left += w + NAV_GAP;
         }
     }
-    if state.page == 2
+    if panel.page == 2
         && (EXPORT_Y.0..EXPORT_Y.1).contains(&y)
         && x >= EXPORT_RECT.0
         && x <= EXPORT_RECT.1
@@ -1964,332 +2022,35 @@ fn hit(state: &State, x: f32, y: f32) -> Option<Action> {
         return Some(Action::ExportCsv);
     }
     // 历史页：时间范围那六行
-    if state.page == 1 && x >= MARGIN && x <= MARGIN + 196.0 && y >= RANGE_TOP {
+    if panel.page == 1 && x >= MARGIN && x <= MARGIN + 196.0 && y >= RANGE_TOP {
         let index = ((y - RANGE_TOP) / RANGE_ROW_H).floor() as usize;
         if index < Range::ALL.len() {
             return Some(Action::Range(Range::ALL[index]));
         }
     }
-    // 应用页：排行行（左键不用，右键用）+「已排除」那一行可以点
-    if state.page == 2 && x >= 254.0 && x <= 674.0 {
-        if !state.snap.excluded.is_empty() && (APP_NOTICE_Y.0..APP_NOTICE_Y.1).contains(&y) {
-            return Some(Action::ClearExclusions);
-        }
+    // 应用页：「已排除 N 个」那一行可以点，全部恢复
+    if panel.page == 2
+        && x >= 254.0
+        && x <= 674.0
+        && !panel.snap.excluded.is_empty()
+        && (APP_NOTICE_Y.0..APP_NOTICE_Y.1).contains(&y)
+    {
+        return Some(Action::ClearExclusions);
     }
     None
 }
 
 /// 右键命中：应用排行里某一行
-fn hit_app_row(state: &State, x: f32, y: f32) -> Option<Action> {
-    if state.page != 2 || !(254.0..674.0).contains(&x) {
+fn hit_app_row(panel: &Panel, x: f32, y: f32) -> Option<Action> {
+    if panel.page != 2 || !(254.0..674.0).contains(&x) || y < APP_RANK_TOP {
         return None;
     }
-    let rows = state.snap.visible_apps().len();
-    if y < APP_RANK_TOP {
-        return None;
-    }
+    let rows = panel.snap.visible_apps().len();
     let index = ((y - APP_RANK_TOP) / APP_RANK_H).floor() as usize;
     if index < rows {
         return Some(Action::ExcludeApp(index));
     }
     None
-}
-
-fn state_of(hwnd: HWND) -> *mut State {
-    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State }
-}
-
-fn backbuffer(state: &mut State, dc: HDC, width: i32, height: i32) {
-    unsafe {
-        if state.back.is_null() || state.width != width || state.height != height {
-            if !state.back.is_null() {
-                DeleteObject(state.back_bitmap as *mut _);
-                DeleteDC(state.back);
-            }
-            state.back = CreateCompatibleDC(dc);
-            state.back_bitmap = CreateCompatibleBitmap(dc, width, height);
-            SelectObject(state.back, state.back_bitmap as HGDIOBJ);
-            state.width = width;
-            state.height = height;
-        }
-    }
-}
-
-fn repaint(hwnd: HWND, state: &mut State, dc: HDC) {
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    unsafe { GetClientRect(hwnd, &mut client) };
-    let (w, h) = (client.right, client.bottom);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    backbuffer(state, dc, w, h);
-    // 先把整块客户区铺成纸色：窗口被拉大时不会露出未绘制的区域
-    let paper = Palette::for_dark(state.dark).paper;
-    unsafe {
-        let brush = CreateSolidBrush(paper as COLORREF);
-        FillRect(
-            state.back,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            },
-            brush,
-        );
-        DeleteObject(brush as *mut _);
-    }
-    // 布局按 900×680 设计，窗口拉大时整体靠左上，不拉伸
-    paint(
-        state.back,
-        state.scale,
-        state.dark,
-        state.page,
-        &state.snap,
-        state.recording,
-        state.toast.as_deref(),
-    );
-    unsafe {
-        BitBlt(dc, 0, 0, w, h, state.back, 0, 0, SRCCOPY);
-    }
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps = std::mem::zeroed();
-            let dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-            let state = state_of(hwnd);
-            if !state.is_null() {
-                repaint(hwnd, &mut *state, dc);
-            }
-            windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
-            0
-        }
-        WM_SIZE => {
-            let state = state_of(hwnd);
-            if !state.is_null() {
-                let dc = GetDC(hwnd);
-                repaint(hwnd, &mut *state, dc);
-                ReleaseDC(hwnd, dc);
-            }
-            0
-        }
-        // 切回这个窗口时重新取一次数：开着放一天也不会是一直不动的旧快照
-        WM_ACTIVATE => {
-            if (wp & 0xFFFF) != 0 {
-                let state = state_of(hwnd);
-                if !state.is_null() {
-                    let state = &mut *state;
-                    let range = state.snap.window.range;
-                    state.snap = crate::stats_snapshot();
-                    state.snap.window = crate::stats_window(range);
-                    state.recording = state.snap.recording;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-            }
-            0
-        }
-        // 右键：把这一行的应用加进/移出排除名单
-        WM_RBUTTONDOWN => {
-            let state = state_of(hwnd);
-            if !state.is_null() {
-                let state = &mut *state;
-                let x = (wp & 0xffff) as i16 as f32 / state.scale;
-                let y = ((wp >> 16) & 0xffff) as i16 as f32 / state.scale;
-                if let Some(Action::ExcludeApp(index)) = hit_app_row(state, x, y) {
-                    let apps = state.snap.visible_apps();
-                    if let Some((name, _, _)) = apps.get(index) {
-                        let name = name.clone();
-                        crate::toggle_stats_exclusion(&name);
-                        // 名单是设置里的，改完重新读一次
-                        state.snap.excluded = crate::stats_excluded_list();
-                        state.toast = Some(format!("已把「{name}」从排行里排除"));
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                }
-            }
-            0
-        }
-        WM_LBUTTONDOWN => {
-            let state = state_of(hwnd);
-            if !state.is_null() {
-                let state = &mut *state;
-                let x = (wp & 0xffff) as i16 as f32 / state.scale;
-                let y = ((wp >> 16) & 0xffff) as i16 as f32 / state.scale;
-                match hit(state, x, y) {
-                    Some(Action::Tab(page)) => {
-                        state.page = page;
-                        state.toast = None;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    Some(Action::ToggleRecording) => {
-                        let next = !state.recording;
-                        state.recording = next;
-                        state.snap.recording = next;
-                        crate::apply_stats_enabled(next);
-                        state.toast = Some(if next {
-                            "已开始记录".to_string()
-                        } else {
-                            "已暂停 · 暂停期间不累计".to_string()
-                        });
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    Some(Action::OpenSettings) => {
-                        crate::open_settings_window();
-                    }
-                    Some(Action::ExportCsv) => {
-                        state.toast = Some(crate::export_stats_csv(state.snap.window.range));
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    Some(Action::Range(range)) => {
-                        state.snap.window = crate::stats_window(range);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    Some(Action::ClearExclusions) => {
-                        crate::clear_stats_exclusion();
-                        state.snap.excluded.clear();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    Some(Action::ExcludeApp(_)) => {}
-                    None => {}
-                }
-            }
-            0
-        }
-        WM_KEYDOWN => {
-            if wp == 0x1B {
-                DestroyWindow(hwnd);
-            }
-            0
-        }
-        WM_DPICHANGED => {
-            // 换屏后重新算「能塞进工作区」的缩放，再按这个尺寸摆窗口
-            let state = state_of(hwnd);
-            if !state.is_null() {
-                let dpi = unsafe { GetDpiForWindow(hwnd) };
-                let scale = fit_scale(dpi as f32 / 96.0);
-                (*state).scale = scale;
-                let width = (W * scale) as i32;
-                let height = (H * scale) as i32;
-                // 位置：系统建议的左上角优先，没有就保持原位
-                let mut pos: RECT = std::mem::zeroed();
-                if lp != 0 {
-                    pos = *(lp as *const RECT);
-                } else {
-                    GetWindowRect(hwnd, &mut pos);
-                }
-                SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    pos.left,
-                    pos.top,
-                    width,
-                    height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-            0
-        }
-        WM_CLOSE => {
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_DESTROY => {
-            let state = state_of(hwnd);
-            if !state.is_null() {
-                let boxed = Box::from_raw(state);
-                if !boxed.back.is_null() {
-                    DeleteObject(boxed.back_bitmap as *mut _);
-                    DeleteDC(boxed.back);
-                }
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
-/// 打开统计窗口。已开着就前置。`dark` 由调用方按系统主题决定。
-pub fn open(dark: bool, snapshot: Snapshot) -> HWND {
-    unsafe {
-        let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide(CLASS_NAME);
-        let mut wc: WNDCLASSW = std::mem::zeroed();
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = Some(wndproc);
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-        wc.lpszClassName = class.as_ptr();
-        RegisterClassW(&wc);
-
-        let title = wide("活动统计");
-        let dpi = 96u32;
-        let scale = fit_scale(dpi as f32 / 96.0);
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            title.as_ptr(),
-            // 固定尺寸：这套版式是 900×680 的，允许拖拽只会露出一块空白
-            (WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX) | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            (W * scale) as i32,
-            (H * scale) as i32,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            instance,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            return hwnd;
-        }
-
-        let mut state = Box::new(State {
-            page: 0,
-            dark,
-            scale,
-            back: std::ptr::null_mut(),
-            back_bitmap: std::ptr::null_mut(),
-            width: 0,
-            height: 0,
-            recording: snapshot.recording,
-            toast: None,
-            snap: snapshot,
-        });
-        let dpi = GetDpiForWindow(hwnd);
-        if dpi > 0 {
-            state.scale = dpi as f32 / 96.0;
-        }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        UpdateWindow(hwnd);
-        hwnd
-    }
-}
-
-/// 提前建类：让主程序启动时就能注册好，避免第一次打开闪一下
-#[allow(dead_code)]
-pub fn register() {
-    unsafe {
-        let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide(CLASS_NAME);
-        let mut wc: WNDCLASSW = std::mem::zeroed();
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = Some(wndproc);
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-        wc.lpszClassName = class.as_ptr();
-        RegisterClassW(&wc);
-    }
 }
 
 /// 离屏渲染一页（预览 / 截图核对用），返回 DIB 位图与 DC

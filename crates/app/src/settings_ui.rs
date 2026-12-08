@@ -161,6 +161,8 @@ enum Hit {
     AutoStart,
     /// 页脚「活动统计」开关
     StatsToggle,
+    /// 顶部标签页：0 显示设置 / 1 活动统计
+    Tab(usize),
     Update,
     /// 页脚「活动统计…」
     Stats,
@@ -493,6 +495,10 @@ struct State {
     scroll: i32,
     /// 自己这个窗口（动效线程要往里投消息）
     hwnd: HWND,
+    /// 当前标签页：0 = 显示设置，1 = 活动统计
+    tab: usize,
+    /// 活动统计面板（第一次切过去才建，没开统计就不用去碰库）
+    stats: Option<Box<crate::stats_ui::Panel>>,
     /// 开关滑块位置（0 = 关，1 = 开）；按下标是 SW_* 那一套
     sw: [f32; 7],
     /// 翻译区块的「展开度」：0 = 收起，1 = 完全展开
@@ -1001,6 +1007,61 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &mut ps);
 }
 
+/// 活动统计面板在设置窗里的可视区域：缩放比例 + 顶部偏移（客户端像素）。
+///
+/// 统计版式是 900×680，其中顶部 64 是它自己的页头——嵌进来以后页头由设置窗的标签条
+/// 代替，所以那一截会被裁掉。
+fn stats_viewport(state: &State, client: RECT) -> (f32, f32) {
+    let header = (64.0 * state.scale).max(1.0);
+    let avail_w = client.right as f32;
+    let avail_h = (client.bottom as f32 - header).max(1.0);
+    let body_h = crate::stats_ui::H - crate::stats_ui::MASTHEAD;
+    let scale = (avail_w / crate::stats_ui::W)
+        .min(avail_h / body_h)
+        .clamp(0.45, 1.6);
+    let used = body_h * scale;
+    // 竖直居中：上下各留一点空白，比在底下堆一大块空更好看
+    let top = header + ((avail_h - used) / 2.0).max(0.0);
+    (scale, top)
+}
+
+/// 统计页整块换成它的纸色，免得中间露出设置窗的底色、看着像断了一截
+unsafe fn paint_stats_backdrop(dc: HDC, state: &State, client: RECT) {
+    let dark = !crate::theme::taskbar_is_light();
+    let paper = crate::stats_ui::Palette::for_dark(dark).paper;
+    let header = (64.0 * state.scale).round() as i32;
+    let brush = CreateSolidBrush(paper);
+    let rect = RECT {
+        left: 0,
+        top: header,
+        right: client.right,
+        bottom: client.bottom,
+    };
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush as *mut _);
+}
+
+/// 把统计面板画进设置窗的后缓冲
+unsafe fn draw_stats_panel(dc: HDC, state: &mut State, client: RECT) {
+    let Some(panel) = state.stats.as_ref() else {
+        return;
+    };
+    let (scale, top) = stats_viewport(state, client);
+    let dark = !crate::theme::taskbar_is_light();
+    let saved = SaveDC(dc);
+    // 注意顺序：裁剪矩形吃的是「逻辑坐标」，必须在改视口原点之前设，
+    // 否则最终设备坐标会再加一次偏移（第一版就是这么错的，内容整体往下掉了 80px）
+    IntersectClipRect(dc, 0, top.round() as i32, client.right, client.bottom);
+    SetViewportOrgEx(
+        dc,
+        0,
+        (top - crate::stats_ui::MASTHEAD * scale).round() as i32,
+        std::ptr::null_mut(),
+    );
+    panel.paint(dc, scale, dark);
+    RestoreDC(dc, saved);
+}
+
 /// 把界面画到任意 DC（窗口的 WM_PAINT、WM_PRINTCLIENT、离屏预览共用）
 unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
     let frame_start = timing().then(std::time::Instant::now);
@@ -1053,17 +1114,37 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
     let right_left = left_right + col_gutter;
     let control_left = pad + p.s(COL_LABEL_W);
 
-    // 标题
-    p.text(
-        "显示设置",
-        state.fonts.title,
-        c.text,
-        pad + p.s(4.0),
-        p.s(16.0),
-        content_right,
-        p.s(46.0),
-        DT_LEFT,
-    );
+    // 标签条：显示设置 / 活动统计（原来这里只有一行标题）
+    let mut tx = pad + p.s(4.0);
+    for (index, label) in ["显示设置", "活动统计"].iter().enumerate() {
+        let active = state.tab == index;
+        let hovered = state.hover == Some(Hit::Tab(index));
+        let tab_w = p.s(120.0);
+        let tab_top = p.s(18.0);
+        let tab_h = p.s(34.0);
+        p.text(
+            label,
+            state.fonts.title,
+            if active {
+                c.text
+            } else if hovered {
+                c.text
+            } else {
+                c.text3
+            },
+            tx,
+            tab_top,
+            tx + tab_w,
+            tab_top + tab_h,
+            DT_CENTER_ALIGN,
+        );
+        if active {
+            // 选中的标签用一条蓝线压住分隔线，和统计窗口的页签同一套语言
+            let y = tab_top + tab_h - p.s(2.0);
+            p.fill(tx, y, tx + tab_w, y + p.s(2.0), c.accent);
+        }
+        tx += tab_w + p.s(6.0);
+    }
 
     // 关闭 ×
     let close_hover = state.hover == Some(Hit::Close);
@@ -1087,6 +1168,14 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
 
     // 顶部分割线
     p.fill(0, p.s(64.0), client.right, p.s(65.0), c.border);
+
+    // 活动统计标签页：整块交给统计面板画，设置自己的内容和页脚都不画
+    if state.tab == 1 {
+        paint_stats_backdrop(dc, state, client);
+        draw_stats_panel(dc, state, client);
+        BitBlt(hdc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+        return;
+    }
 
     // ---------------------------------------------------------------- 可滚动内容
     //
@@ -2691,6 +2780,11 @@ unsafe fn open_popup(settings: HWND, row: usize, models_mode: bool) {
 // ---------------------------------------------------------------- 主窗口
 
 pub fn open(parent: HWND, settings: &Settings) {
+    open_at(parent, settings, 0)
+}
+
+/// `tab`：0 = 显示设置，1 = 活动统计
+pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
     unsafe {
         // NST_TIMING=1 时把打开设置窗各阶段的耗时写进日志（排查「打开慢」用）
         let trace = timing();
@@ -2851,6 +2945,8 @@ pub fn open(parent: HWND, settings: &Settings) {
             scroll_drag: false,
             scroll: 0,
             hwnd: std::ptr::null_mut(),
+            tab,
+            stats: None,
             sw: [
                 if settings.ai_enabled { 1.0 } else { 0.0 },
                 if settings.shot_enabled { 1.0 } else { 0.0 },
@@ -2867,6 +2963,13 @@ pub fn open(parent: HWND, settings: &Settings) {
             popup_row: 0,
         }));
         mark("state+fonts");
+
+        // 直接从「活动统计」标签打开时，先把数据取好
+        if (*state).tab == 1 {
+            (*state).stats = Some(Box::new(crate::stats_ui::Panel::new(
+                crate::stats_snapshot(),
+            )));
+        }
 
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -2918,7 +3021,12 @@ pub fn last_hwnd() -> HWND {
 /// 离屏渲染设置窗到 PNG（改布局时用来做像素比对）
 pub unsafe fn preview_png(path: &str) -> bool {
     let settings = Settings::load();
-    open(std::ptr::null_mut(), &settings);
+    // NST_SETTINGS_TAB=1 时渲染「活动统计」标签，方便核对内嵌后的版式
+    let tab = std::env::var("NST_SETTINGS_TAB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    open_at(std::ptr::null_mut(), &settings, tab);
     let hwnd = last_hwnd();
     if hwnd.is_null() {
         return false;
@@ -2994,6 +3102,21 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     let l = layout(state, client);
     if contains(&l.close, point) {
         return Some(Hit::Close);
+    }
+    // 顶部标签条：宽度和绘制那边保持一致（96 + 6 间距）
+    let tab_w = s(120.0, state.scale);
+    let tab_left = s(24.0, state.scale);
+    if point.y >= s(18.0, state.scale) && point.y <= s(52.0, state.scale) {
+        for index in 0..2usize {
+            let x = tab_left + index as i32 * (tab_w + s(6.0, state.scale));
+            if point.x >= x && point.x <= x + tab_w {
+                return Some(Hit::Tab(index));
+            }
+        }
+    }
+    // 活动统计页整块交给统计面板，别让下面的控件抢走点击
+    if state.tab == 1 {
+        return None;
     }
     if contains(&l.done, point) {
         return Some(Hit::Done);
@@ -3520,6 +3643,23 @@ fn toggle_translate(state: &mut State) {
     start_anim(state.hwnd);
 }
 
+/// 切标签页：切到统计时懒加载面板（没开统计也就不用查库）
+fn switch_tab(state: &mut State, tab: usize) {
+    if state.tab == tab {
+        return;
+    }
+    state.tab = tab;
+    if tab == 1 && state.stats.is_none() {
+        state.stats = Some(Box::new(crate::stats_ui::Panel::new(crate::stats_snapshot())));
+    } else if tab == 1 {
+        if let Some(panel) = state.stats.as_mut() {
+            panel.refresh();
+        }
+    }
+    state.scroll = 0;
+    start_anim(state.hwnd);
+}
+
 fn toggle_auto_start(state: &mut State) {
     state.auto_start = !state.auto_start;
     crate::apply_auto_start(state.parent, state.auto_start);
@@ -3746,6 +3886,31 @@ unsafe extern "system" fn dialog_proc(
             }
             0
         }
+        // 活动统计页的右键：把排行里那一行排除
+        WM_RBUTTONDOWN => {
+            let state = state_of(hwnd);
+            if !state.is_null() && (*state).tab == 1 {
+                let mut client: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut client);
+                let mut point = POINT {
+                    x: (lparam as i32) & 0xFFFF,
+                    y: ((lparam as i32) >> 16) & 0xFFFF,
+                };
+                ScreenToClient(hwnd, &mut point);
+                let (scale, top) = stats_viewport(&*state, client);
+                let lx = point.x as f32 / scale;
+                let ly = (point.y as f32 - top) / scale + crate::stats_ui::MASTHEAD;
+                let needs = (*state)
+                    .stats
+                    .as_mut()
+                    .map(|panel| panel.right_click(lx, ly))
+                    .unwrap_or(false);
+                if needs {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let state = state_of(hwnd);
             if state.is_null() {
@@ -3897,6 +4062,29 @@ unsafe extern "system" fn dialog_proc(
                 }
             }
 
+            // 活动统计标签页：点击先交给统计面板（坐标换算成面板逻辑坐标）
+            if state.tab == 1 {
+                let (scale, top) = stats_viewport(state, client);
+                let lx = point.x as f32 / scale;
+                let ly = (point.y as f32 - top) / scale + crate::stats_ui::MASTHEAD;
+                // 标签条本身还归设置窗管
+                if point.y as f32 <= 64.0 * state.scale {
+                    if let Some(Hit::Tab(index)) = hit_test(state, client, point) {
+                        switch_tab(state, index);
+                    }
+                    return 0;
+                }
+                let needs = state
+                    .stats
+                    .as_mut()
+                    .map(|panel| panel.click(lx, ly))
+                    .unwrap_or(false);
+                if needs {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
+
             // 鼠标点谁，焦点就落在谁身上（焦点框只在键盘操作时显示）
             let hit = hit_test(state, client, point);
             if state.capture != 0
@@ -3915,6 +4103,10 @@ unsafe extern "system" fn dialog_proc(
             match hit {
                 Some(Hit::Close) | Some(Hit::Done) => {
                     DestroyWindow(hwnd);
+                }
+                Some(Hit::Tab(index)) => {
+                    switch_tab(state, index);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 Some(Hit::Slider) => {
                     state.slider_drag = true;
@@ -3996,8 +4188,9 @@ unsafe extern "system" fn dialog_proc(
                     return 0;
                 }
                 Some(Hit::Stats) => {
-                    let dark = !crate::theme::taskbar_is_light();
-                    crate::stats_ui::open(dark, crate::stats_snapshot());
+                    // 页脚这个按钮现在就是「切到活动统计标签」
+                    switch_tab(state, 1);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
                 Some(Hit::StatsToggle) => {
