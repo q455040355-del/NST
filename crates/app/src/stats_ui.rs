@@ -222,6 +222,8 @@ pub struct Snapshot {
     pub achievement_total: u32,
     /// 采集线程最后一次心跳（没有过就是 None）
     pub last_beat: Option<i64>,
+    /// 最近 1 小时每个键的次数（热力图悬停提示用）
+    pub hour_keys: [u32; 256],
 }
 
 /// 历史页的时间范围
@@ -571,6 +573,7 @@ impl Snapshot {
             achieved_total: 0,
             achievement_total: 6,
             last_beat: None,
+            hour_keys: [0; 256],
         }
     }
 
@@ -684,8 +687,19 @@ impl Snapshot {
             achieved_total: 2,
             achievement_total: 6,
             last_beat: None,
+            hour_keys: hour_keys_of(&keys),
         }
     }
+}
+
+
+/// 演示用：把累计按键按比例缩成「最近 1 小时」的样子
+fn hour_keys_of(keys: &[u32; 256]) -> [u32; 256] {
+    let mut out = [0u32; 256];
+    for (i, v) in keys.iter().enumerate() {
+        out[i] = v / 24;
+    }
+    out
 }
 
 // ---------------------------------------------------------------- 绘制工具
@@ -995,15 +1009,13 @@ const KEY_VKS: [&[u16]; 6] = [
     &[0xA2, 0x5B, 0xA4, 0x20, 0xA5, 0x5D, 0xA3],
 ];
 
-unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
+unsafe fn page_keyboard(p: &Painter, snap: &Snapshot, hover: Option<(f32, f32)>) {
     let pal = p.pal;
     let left_w = 196.0;
     let mid_x = 254.0;
-    let mid_w = 420.0;
-    let right_x = 698.0;
-    let right_w = 166.0;
+    // 右栏搬到下面以后，中间这栏可以一路铺到右边距
+    let mid_w = W - MARGIN - mid_x;
     vertical_rule(p, 242.0, 108.0, 596.0);
-    vertical_rule(p, 686.0, 108.0, 596.0);
 
     // 左栏
     col_labels(p, MARGIN, left_w, 108.0, &format!("{}按键", snap.scope()));
@@ -1030,7 +1042,8 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
             if delta > 0.0 { "+" } else { "−" },
             delta.abs()
         )
-    };    p.text(p.f.small, pal.ink3, &trend, MARGIN, 180.0, left_w, 16.0, 0);
+    };
+    p.text(p.f.small, pal.ink3, &trend, MARGIN, 180.0, left_w, 16.0, 0);
 
     let mut y = 206.0;
     y = stat_row(
@@ -1042,7 +1055,15 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
         &snap.peak_kpm_now().to_string(),
         "键/分",
     );
-    y = stat_row(p, MARGIN, left_w, y, "峰值 APM", &snap.peak_apm.to_string(), "次/分");
+    y = stat_row(
+        p,
+        MARGIN,
+        left_w,
+        y,
+        "峰值 APM",
+        &snap.peak_apm.to_string(),
+        "次/分",
+    );
     y = stat_row(
         p,
         MARGIN,
@@ -1051,7 +1072,8 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
         "点击合计",
         &format_num(snap.total_clicks()),
         "次",
-    );    let _ = stat_row(
+    );
+    let _ = stat_row(
         p,
         MARGIN,
         left_w,
@@ -1061,20 +1083,23 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
         "格",
     );
 
-    // 左下：今天给七日柱，其它范围给每日曲线
+    // 左栏底部：每日按键
+    let bar_top = 392.0;
+    let bar_h = 92.0;
     if snap.rangy() {
-        col_labels(
-            p,
-            MARGIN,
-            left_w,
-            372.0,
-            &format!("{} · 每日按键", snap.scope()),
-        );
-        let bar_top = 392.0;
-        let bar_h = 92.0;
-        let series = &snap.window.series;
+        col_labels(p, MARGIN, left_w, 372.0, &format!("{} · 每日按键", snap.scope()));
+        let series = snap.window.series.clone();
         if series.is_empty() {
-            p.text(p.f.tiny, pal.ink3, "没有记录", MARGIN, bar_top + 30.0, left_w, 14.0, 1);
+            p.text(
+                p.f.small,
+                pal.ink3,
+                "这段时间还没有记录",
+                MARGIN,
+                400.0,
+                left_w,
+                18.0,
+                0,
+            );
         } else {
             let max = series.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1) as f32;
             let n = series.len();
@@ -1092,11 +1117,18 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
             }
         }
         p.hline(MARGIN, left_w, bar_top + bar_h, pal.rule, 1.0);
-        p.text(p.f.tiny, pal.ink3, &snap.window.span, MARGIN, bar_top + bar_h + 4.0, left_w, 12.0, 0);
+        p.text(
+            p.f.tiny,
+            pal.ink3,
+            &snap.window.span,
+            MARGIN,
+            bar_top + bar_h + 4.0,
+            left_w,
+            12.0,
+            0,
+        );
     } else {
         col_labels(p, MARGIN, left_w, 372.0, "近七日 · 每日按键");
-        let bar_top = 392.0;
-        let bar_h = 92.0;
         let max = *snap.week.iter().max().unwrap_or(&1) as f32;
         let bw = (left_w - 6.0 * 6.0) / 7.0;
         for (i, v) in snap.week.iter().enumerate() {
@@ -1120,7 +1152,7 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
         );
     }
 
-    // 中栏：键盘
+    // 中栏：键盘（占满 254..864）
     col_labels(
         p,
         mid_x,
@@ -1130,11 +1162,13 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
     );
     let gap = 1.0;
     let unit = (mid_w - 14.0 * gap) / 15.0;
-    let key_h = 22.0;
+    let key_h = 24.0;
     // 真实计数归一：0 次 = 空，最大值 = 最深；空键盘就整片留白
     let counts = snap.keys_vk();
     let peak = counts.iter().copied().max().unwrap_or(0);
     let mut ky = 128.0;
+    // 鼠标停在哪个键上（用来出提示）
+    let mut hovered: Option<(f32, f32, f32, f32, usize)> = None;
     for (ri, row) in KEY_ROWS.iter().enumerate() {
         let mut kx = mid_x;
         for (ci, (label, units)) in row.iter().enumerate() {
@@ -1152,6 +1186,16 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
             p.fill(kx, ky, kw, key_h, p.level_color(level));
             let fg = if level >= 3 { pal.paper } else { pal.ink2 };
             p.text(p.f.tiny, fg, label, kx, ky, kw, key_h, 1);
+            if let Some((hx, hy)) = hover {
+                if hx >= kx && hx <= kx + kw && hy >= ky && hy <= ky + key_h {
+                    let vk = KEY_VKS
+                        .get(ri)
+                        .and_then(|r| r.get(ci))
+                        .copied()
+                        .unwrap_or(0);
+                    hovered = Some((kx, ky, kw, key_h, vk as usize));
+                }
+            }
             kx += kw + gap;
         }
         ky += key_h + gap;
@@ -1162,11 +1206,11 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
         p,
         mid_x,
         mid_w,
-        300.0,
+        286.0,
         &format!("{}节奏 · 每小时按键", snap.scope()),
     );
-    let chart_top = 318.0;
-    let chart_h = 70.0;
+    let chart_top = 304.0;
+    let chart_h = 74.0;
     let step = mid_w / 23.0;
     if !snap.hours_visible() {
         p.text(
@@ -1227,42 +1271,23 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
         );
     }
 
-    // 读法
-    p.hline(mid_x, mid_w, 520.0, pal.rule2, 1.0);
-    col_labels(p, mid_x, mid_w, 528.0, "读法");
-    p.text(
-        p.f.small,
-        pal.ink2,
-        "色深 = 当日累计按键数；凌晨格子为空表示无输入。",
-        mid_x,
-        548.0,
-        mid_w,
-        18.0,
-        0,
-    );
-    p.text(
-        p.f.small,
-        pal.ink2,
-        "窗口关闭不中断采集，热力图打开时按当前累计重画。",
-        mid_x,
-        566.0,
-        mid_w,
-        18.0,
-        0,
-    );
+    // ---- 底部横条：十指负载 / 纠错 / 寿命（原来挤在右边那一列）
+    p.hline(mid_x, mid_w, 404.0, pal.rule2, 1.0);
 
-    // 右栏：十指
-    col_labels(p, right_x, right_w, 108.0, "十指负载");
+    // 十指：两列各五行，比原来竖着十行省一半高度
+    col_labels(p, mid_x, 200.0, 412.0, "十指负载");
     let names = ["左小", "左无", "左中", "左食", "左拇", "右拇", "右食", "右中", "右无", "右小"];
-    let mut fy = 128.0;
+    let track_w = 96.0;
     for (i, v) in snap.fingers_now().iter().enumerate() {
-        // v 是 0..1 的占比
-        let track_w = right_w - 62.0;
-        p.text(p.f.tiny, pal.ink2, names[i], right_x, fy, 32.0, 14.0, 0);
-        p.fill(right_x + 34.0, fy + 5.0, track_w, 5.0, pal.rule2);
+        let col = i / 5;
+        let row = i % 5;
+        let x = mid_x + col as f32 * 176.0;
+        let fy = 432.0 + row as f32 * 16.0;
+        p.text(p.f.tiny, pal.ink2, names[i], x, fy, 28.0, 14.0, 0);
+        p.fill(x + 30.0, fy + 5.0, track_w, 5.0, pal.rule2);
         let w = track_w * (*v / 0.19).min(1.0);
         p.fill(
-            right_x + 34.0,
+            x + 30.0,
             fy + 5.0,
             w,
             5.0,
@@ -1272,48 +1297,109 @@ unsafe fn page_keyboard(p: &Painter, snap: &Snapshot) {
             p.f.tiny,
             pal.ink3,
             &format!("{:.0}%", v * 100.0),
-            right_x + right_w - 26.0,
+            x + 132.0,
             fy,
-            26.0,
+            30.0,
             14.0,
         );
-        fy += 14.0;
     }
 
     // 纠错
-    col_labels(p, right_x, right_w, 290.0, "纠错比例");
-    p.text(p.f.num_s, pal.ink, &format!("{:.2}", snap.correction_now()), right_x, 306.0, 70.0, 26.0, 0);
-    p.text(p.f.tiny, pal.ink3, "%", right_x + 62.0, 314.0, 12.0, 14.0, 0);
+    let corr_x = mid_x + 380.0;
+    col_labels(p, corr_x, 120.0, 412.0, "纠错比例");
+    p.text(
+        p.f.num_s,
+        pal.ink,
+        &format!("{:.2}", snap.correction_now()),
+        corr_x,
+        430.0,
+        60.0,
+        26.0,
+        0,
+    );
+    p.text(p.f.tiny, pal.ink3, "%", corr_x + 52.0, 440.0, 12.0, 14.0, 0);
     p.text(
         p.f.tiny,
         pal.ink3,
-        &format!("退格 {} 次 · 健康 < 1.5%", snap.backspace_now()),
-        right_x,
-        334.0,
-        right_w,
+        &format!("退格 {} 次", snap.backspace_now()),
+        corr_x,
+        460.0,
+        110.0,
         14.0,
         0,
     );
+    p.text(p.f.tiny, pal.ink3, "健康 < 1.5%", corr_x, 474.0, 110.0, 14.0, 0);
 
     // 寿命
-    col_labels(p, right_x, right_w, 380.0, "硬件寿命");
+    let life_x = mid_x + 500.0;
+    col_labels(p, life_x, 100.0, 412.0, "硬件寿命");
     let life_names = ["键帽", "微动", "滚轮"];
-    let mut ly = 398.0;
     for (i, (wear, years)) in snap.life.iter().enumerate() {
-        p.text(p.f.tiny, pal.ink2, life_names[i], right_x, ly, 26.0, 14.0, 0);
-        let track_w = right_w - 62.0;
-        p.fill(right_x + 28.0, ly + 5.0, track_w, 3.0, pal.rule2);
-        p.fill(right_x + 28.0, ly + 5.0, track_w * wear, 3.0, pal.ink);
+        let ly = 432.0 + i as f32 * 18.0;
+        p.text(p.f.tiny, pal.ink2, life_names[i], life_x, ly, 26.0, 14.0, 0);
+        p.fill(life_x + 28.0, ly + 5.0, 34.0, 3.0, pal.rule2);
+        p.fill(life_x + 28.0, ly + 5.0, 34.0 * wear, 3.0, pal.ink);
         p.text_right(
             p.f.tiny,
             pal.ink3,
             &format!("{:.1} 年", years),
-            right_x + right_w - 32.0,
+            life_x + 64.0,
             ly,
-            32.0,
+            46.0,
             14.0,
         );
-        ly += 20.0;
+    }
+
+    // 读法
+    p.hline(mid_x, mid_w, 528.0, pal.rule2, 1.0);
+    col_labels(p, mid_x, mid_w, 534.0, "读法");
+    p.text(
+        p.f.small,
+        pal.ink2,
+        "色深 = 当键累计按键数；悬停可看该键最近 1 小时的次数。",
+        mid_x,
+        554.0,
+        mid_w,
+        18.0,
+        0,
+    );
+    p.text(
+        p.f.small,
+        pal.ink2,
+        "窗口关闭不中断采集，热力图打开时按当前累计重画。",
+        mid_x,
+        572.0,
+        mid_w,
+        18.0,
+        0,
+    );
+
+    // 悬停提示：贴着键的下方画一条小浮层，不出窗口
+    if let Some((kx, ky, kw, kh, vk)) = hovered {
+        let name = KEY_ROWS
+            .iter()
+            .flat_map(|row| row.iter())
+            .zip(KEY_VKS.iter().flat_map(|r| r.iter()))
+            .find(|(_, v)| **v as usize == vk)
+            .map(|((label, _), _)| *label)
+            .unwrap_or("");
+        let hour = snap.hour_keys[vk as usize];
+        let total = counts[vk as usize];
+        let text = format!("{name} · 最近 1 小时 {hour} 次 · 本范围 {total} 次");
+        let tw = p.text_w(p.f.tiny, &text) + 16.0;
+        let th = 22.0;
+        let mut tx = kx + kw / 2.0 - tw / 2.0;
+        tx = tx.clamp(mid_x, mid_x + mid_w - tw);
+        let mut ty = ky + kh + 4.0;
+        if ty + th > 400.0 {
+            ty = ky - th - 4.0;
+        }
+        p.fill(tx, ty, tw, th, pal.paper);
+        p.fill(tx, ty, tw, 1.0, pal.rule);
+        p.fill(tx, ty + th - 1.0, tw, 1.0, pal.rule);
+        p.fill(tx, ty, 1.0, th, pal.rule);
+        p.fill(tx + tw - 1.0, ty, 1.0, th, pal.rule);
+        p.text(p.f.tiny, pal.ink, &text, tx + 8.0, ty, tw - 16.0, th, 1);
     }
 }
 
@@ -1832,6 +1918,7 @@ pub fn paint(
     snap: &Snapshot,
     recording: bool,
     toast: Option<&str>,
+    hover: Option<(f32, f32)>,
 ) {
     let pal = Palette::for_dark(dark);
     let fonts = Fonts::create(scale);
@@ -1875,7 +1962,7 @@ pub fn paint(
             _ => {}
         }
         match page {
-            0 => page_keyboard(&p, snap),
+            0 => page_keyboard(&p, snap, hover),
             1 => page_history(&p, snap),
             _ => page_apps(&p, snap),
         }
@@ -1907,6 +1994,8 @@ pub struct Panel {
     pub snap: Snapshot,
     pub toast: Option<String>,
     pub recording: bool,
+    /// 鼠标在面板里的位置（逻辑坐标），热力图靠它决定提示画哪一格
+    pub hover: Option<(f32, f32)>,
 }
 
 impl Panel {
@@ -1917,6 +2006,7 @@ impl Panel {
             snap,
             toast: None,
             recording,
+            hover: None,
         }
     }
 
@@ -1938,6 +2028,7 @@ impl Panel {
             &self.snap,
             self.recording,
             self.toast.as_deref(),
+            self.hover,
         );
     }
 
@@ -2096,7 +2187,7 @@ impl Offscreen {
                 return None;
             }
             SelectObject(dc, bitmap as HGDIOBJ);
-            paint(dc, scale, dark, page, snap, true, None);
+            paint(dc, scale, dark, page, snap, true, None, None);
             Some(Self {
                 dc,
                 bitmap,

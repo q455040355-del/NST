@@ -3000,6 +3000,20 @@ pub unsafe fn preview_png(path: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
+    // NST_SETTINGS_HOVER=x,y：把面板的鼠标位置设到某处，用来核对悬停提示
+    if let Ok(spec) = std::env::var("NST_SETTINGS_HOVER") {
+        if let Some((x, y)) = spec.split_once(',') {
+            let hx: f32 = x.trim().parse().unwrap_or(0.0);
+            let hy: f32 = y.trim().parse().unwrap_or(0.0);
+            let state = state_of(hwnd);
+            if !state.is_null() {
+                if let Some(panel) = (*state).stats.as_mut() {
+                    panel.hover = Some((hx, hy));
+                }
+            }
+        }
+    }
+
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
     let width = (client.right - client.left).max(1);
@@ -3843,6 +3857,29 @@ unsafe extern "system" fn dialog_proc(
                 return 0;
             }
 
+            // 活动统计页：把鼠标位置换算成面板坐标，热力图靠它出提示
+            if state.tab == 1 {
+                let (scale, top) = stats_viewport(state, client);
+                let lx = point.x as f32 / scale;
+                let ly = (point.y as f32 - top) / scale + crate::stats_ui::MASTHEAD;
+                let inside = point.x >= 0
+                    && point.x <= client.right
+                    && point.y as f32 >= top
+                    && point.y <= client.bottom;
+                let next = if inside { Some((lx, ly)) } else { None };
+                let changed = match (&state.stats, next) {
+                    (Some(panel), Some(_)) => panel.hover != next,
+                    _ => false,
+                };
+                if let Some(panel) = state.stats.as_mut() {
+                    panel.hover = next;
+                }
+                if changed {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
+
             let hover = hit_test(state, client, point);
             if state.hover != hover {
                 state.hover = hover;
@@ -4031,10 +4068,18 @@ unsafe extern "system" fn dialog_proc(
                 let (scale, top) = stats_viewport(state, client);
                 let lx = point.x as f32 / scale;
                 let ly = (point.y as f32 - top) / scale + crate::stats_ui::MASTHEAD;
-                // 标签条本身还归设置窗管
+                // 顶部这一条（关闭按钮、标签条）仍然归设置窗自己
                 if point.y as f32 <= 64.0 * state.scale {
-                    if let Some(Hit::Tab(index)) = hit_test(state, client, point) {
-                        switch_tab(state, index);
+                    match hit_test(state, client, point) {
+                        Some(Hit::Close) | Some(Hit::Done) => {
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        Some(Hit::Tab(index)) => {
+                            switch_tab(state, index);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                        _ => {}
                     }
                     return 0;
                 }

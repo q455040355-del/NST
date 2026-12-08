@@ -756,6 +756,23 @@ impl Store {
         Ok(out)
     }
 
+    /// 最近 `minutes` 分钟内每个键按了多少次（热力图悬停用，逐分钟求和）
+    pub fn keys_since(&self, now: i64, minutes: i64) -> rusqlite::Result<[u32; 256]> {
+        let mut out = [0u32; 256];
+        let floor = (now / 60) * 60 - (minutes.max(1) - 1) * 60;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT keys FROM minute WHERE ts >= ?1 AND ts <= ?2")?;
+        let mut rows = stmt.query(params![floor, now])?;
+        while let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            for (vk, count) in decode_keys(&blob).iter().enumerate() {
+                out[vk] = out[vk].saturating_add(*count);
+            }
+        }
+        Ok(out)
+    }
+
     /// 区间内按「小时」汇总的按键（只有分钟级数据还在时才有内容）
     pub fn window_hours(&self, from: i64, to: i64) -> rusqlite::Result<[u32; 24]> {
         let mut out = [0u32; 24];
@@ -1520,8 +1537,35 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_roundtrips() {
+    fn keys_since_sums_only_the_recent_window() {
         set_local_offset(0);
+        let path = temp_db("since");
+        let mut store = Store::open(&path).expect("open");
+        let now = 1_797_139_260; // 整分钟
+        // 一小时窗口里有两分钟的数据，窗口外（2 小时前）还有一分钟
+        let mk = |ts: i64, w: u32| {
+            let mut c = [0u32; 256];
+            c[0x57] = w; // W
+            Minute {
+                ts,
+                counts: c,
+                clicks: 0,
+                wheel: 0,
+                move_px: 0,
+            }
+        };
+        store
+            .flush(&[mk(now - 60, 5), mk(now - 600, 5), mk(now - 7200, 3)])
+            .expect("flush");
+        let recent = store.keys_since(now, 60).expect("query");
+        assert_eq!(recent[0x57], 10, "窗口内两分钟合计 5+5");
+        let wider = store.keys_since(now, 1440).expect("query");
+        assert_eq!(wider[0x57], 13, "放宽到一天就把更早那次也算上");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn heartbeat_roundtrips() {        set_local_offset(0);
         let path = temp_db("beat");
         let store = Store::open(&path).expect("open");
         assert!(store.heartbeat().is_none(), "一开始没有心跳");

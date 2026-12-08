@@ -2479,6 +2479,7 @@ pub(crate) fn stats_snapshot() -> stats_ui::Snapshot {
         achieved_total: achievements_now.iter().filter(|a| a.achieved).count() as u32,
         achievement_total: netspeed_core::stats::ACHIEVEMENTS.len() as u32,
         last_beat: store.heartbeat(),
+        hour_keys: store.keys_since(now, 60).unwrap_or([0; 256]),
     }
 }
 
