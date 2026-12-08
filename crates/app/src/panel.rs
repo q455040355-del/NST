@@ -579,7 +579,7 @@ impl Panel {
             return Hint::new()
                 .tag(tag)
                 .title(title)
-                .text("右键 → 进程明细（需一次管理员授权）");
+                .text("设置 → 页脚「进程明细」（需一次管理员授权）");
         }
 
         let card = Hint::new().tag(tag).title(title);

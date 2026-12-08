@@ -1720,6 +1720,12 @@ fn update_hover_hint(hwnd: HWND) {
 
     // 上面那行 = 上传，下面那行 = 下载。任何视图都生效：
     // 面板停在内存/温度/AI 视图时以前整块都没热区，鼠标划过去毫无反应
+    // 进程明细没开就别在网速上弹浮窗：只报个速度没什么用，还挡着看
+    if !panel.settings.netproc_enabled && !crate::netproc::mock() {
+        hint::hide();
+        return;
+    }
+
     for (index, up) in [(0usize, true), (1usize, false)] {
         let Some(zone) = panel.row_hot_rect(index) else {
             continue;
