@@ -62,6 +62,7 @@ const SW_GIF: usize = 3;
 const SW_TRANSLATE: usize = 4;
 const SW_AUTOSTART: usize = 5;
 const SW_STATS: usize = 6;
+const SW_NETPROC: usize = 7;
 
 static ANIM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 上一帧还没被画完（消息队列里只允许排一帧，排多了会几帧挤在一起跳）
@@ -161,6 +162,8 @@ enum Hit {
     AutoStart,
     /// 页脚「活动统计」开关
     StatsToggle,
+    /// 页脚「进程明细」开关
+    NetprocToggle,
     /// 顶部标签页：0 显示设置 / 1 活动统计
     Tab(usize),
     Update,
@@ -427,6 +430,8 @@ struct State {
     refresh: usize,
     font: usize,
     ai_enabled: bool,
+    /// 进程明细开关
+    netproc_enabled: bool,
     ai_sources: [bool; 6],
     auto_start: bool,
     /// 活动统计（键鼠 / 历史 / 应用使用）
@@ -504,7 +509,7 @@ struct State {
     /// 切换方向：+1 往右滑，-1 往左滑
     tab_dir: f32,
     /// 开关滑块位置（0 = 关，1 = 开）；按下标是 SW_* 那一套
-    sw: [f32; 7],
+    sw: [f32; 8],
     /// 翻译区块的「展开度」：0 = 收起，1 = 完全展开
     tr_open: f32,
     /// AI 来源那六格的手风琴展开度
@@ -557,6 +562,8 @@ struct Layout {
     update: RECT,
     /// 页脚「活动统计」开关（在开机自启右边）
     stats_toggle: RECT,
+    /// 页脚「进程明细」开关（在活动统计右边）
+    netproc_toggle: RECT,
     /// 翻译区块：两颗服务商胶囊 + 三个输入框
     tr_chatgpt: RECT,
     tr_deepseek: RECT,
@@ -740,9 +747,16 @@ fn layout(state: &State, client: RECT) -> Layout {
         },
         // 页脚：开机自启右边的「活动统计」开关
         stats_toggle: RECT {
-            left: auto_right + s(10.0, scale),
+            left: auto_right + s(14.0, scale),
             top: done.top,
-            right: auto_right + s(10.0, scale) + s(150.0, scale),
+            right: auto_right + s(14.0, scale) + s(132.0, scale),
+            bottom: done.bottom,
+        },
+        // 再往右是「进程明细」（原来在托盘菜单里）
+        netproc_toggle: RECT {
+            left: auto_right + s(166.0, scale),
+            top: done.top,
+            right: auto_right + s(166.0, scale) + s(132.0, scale),
             bottom: done.bottom,
         },
         // 翻译是表单：标签在控件上方，控件铺满整列（从列左缘起，不再空出标签列）
@@ -1030,7 +1044,7 @@ unsafe fn draw_stats_panel(dc: HDC, state: &mut State, client: RECT) {
     let saved = SaveDC(dc);
     // 顺序要紧：裁剪矩形吃的是逻辑坐标，必须在改视口原点之前设
     IntersectClipRect(dc, 0, top.round() as i32, client.right, client.bottom);
-    let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * scale).round() as i32;
+    let slide = ((1.0 - state.tab_anim) * 36.0 * state.tab_dir * scale).round() as i32;
     SetViewportOrgEx(
         dc,
         slide,
@@ -1048,9 +1062,11 @@ unsafe fn draw_stats_panel(dc: HDC, state: &mut State, client: RECT) {
 unsafe fn draw_history_panel(dc: HDC, state: &mut State, client: RECT) {
     let header = (64.0 * state.scale).round() as i32;
     let top_gap = (56.0 * state.scale).round() as i32;
-    let width = client.right;
-    let height = client.bottom - header + top_gap;
-    let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * state.scale).round() as i32;
+    // 右边和底下留 10px：滚动条和表格最后一行不至于贴着卡片边缘被切掉
+    let margin = (10.0 * state.scale).round() as i32;
+    let width = client.right - margin;
+    let height = client.bottom - header + top_gap - margin;
+    let slide = ((1.0 - state.tab_anim) * 36.0 * state.tab_dir * state.scale).round() as i32;
 
     // 先刷底色，滑入时不会露出上一页
     let brush = CreateSolidBrush(crate::theme::ui().surface);
@@ -1209,20 +1225,22 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
     }
     let scroll = state.scroll;
 
+    // 切标签时的滑入：和另外两个标签一致，页头不动、内容滑
+    let slide = ((1.0 - state.tab_anim) * 36.0 * state.tab_dir * state.scale).round() as i32;
     let saved = SaveDC(dc);
     if saved != 0 {
         IntersectClipRect(dc, 0, view_top, client.right, view_bottom);
-        SetViewportOrgEx(dc, 0, -scroll, std::ptr::null_mut());
+        SetViewportOrgEx(dc, slide, -scroll, std::ptr::null_mut());
     }
     // GDI+ 不认视口原点和 GDI 裁剪区，滚动那点位移和裁剪区得自己补上，
     // 否则滚起来以后「抗锯齿的那一半」会原地不动 / 画到页头上去
     if let Some(aa) = &p.aa {
-        aa.translate(0, -scroll);
+        aa.translate(slide, -scroll);
         // 可见带是窗口的 view_top..view_bottom，换算回「没滚动」的内容坐标
         aa.clip_rect(
-            0,
+            -slide,
             view_top + scroll,
-            client.right,
+            client.right - slide,
             view_bottom + scroll,
         );
     }
@@ -2326,6 +2344,24 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
             DT_LEFT,
         );
         switch(sx, sy, sw_w, sw_h, state.sw[SW_STATS]);
+
+        // 进程明细（页脚第三个开关，原来在托盘菜单里）
+        let area = l.netproc_toggle;
+        let hovered = state.hover == Some(Hit::NetprocToggle);
+        let sx = area.right - sw_w;
+        let mid = (area.top + area.bottom) / 2;
+        let sy = mid - sw_h / 2;
+        p.text(
+            "进程明细",
+            state.fonts.value,
+            if hovered { c.text } else { c.text2 },
+            area.left,
+            area.top,
+            sx - p.s(10.0),
+            area.bottom,
+            DT_LEFT,
+        );
+        switch(sx, sy, sw_w, sw_h, state.sw[SW_NETPROC]);
     }
 
     // 提交（缓冲是常驻的，由 state.back 管，这里不能删）
@@ -2881,6 +2917,7 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
             ],
             auto_start: settings.auto_start,
             stats_enabled: settings.stats_enabled,
+            netproc_enabled: settings.netproc_enabled,
             shot_enabled: settings.shot_enabled,
             ocr_enabled: settings.ocr_enabled,
             gif_enabled: settings.gif_enabled,
@@ -2945,6 +2982,7 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
                 if settings.translate_enabled { 1.0 } else { 0.0 },
                 if settings.auto_start { 1.0 } else { 0.0 },
                 if settings.stats_enabled { 1.0 } else { 0.0 },
+                if settings.netproc_enabled { 1.0 } else { 0.0 },
             ],
             tr_open: if settings.translate_enabled { 1.0 } else { 0.0 },
             ai_open: if settings.ai_enabled { 1.0 } else { 0.0 },
@@ -3173,6 +3211,9 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     }
     if contains(&l.stats_toggle, point) {
         return Some(Hit::StatsToggle);
+    }
+    if contains(&l.netproc_toggle, point) {
+        return Some(Hit::NetprocToggle);
     }
     if contains(&l.auto_start, point) {
         return Some(Hit::AutoStart);
@@ -3639,6 +3680,7 @@ fn advance_anim(state: &mut State) {
         state.translate_enabled,
         state.auto_start,
         state.stats_enabled,
+        state.netproc_enabled,
     ];
     let mut busy = false;
     let k = 1.0 - (-dt * 22.0).exp();
@@ -3668,7 +3710,7 @@ fn advance_anim(state: &mut State) {
 
     // 标签切换的滑入
     if state.tab_anim < 1.0 {
-        state.tab_anim += (1.0 - state.tab_anim) * (1.0 - (-dt * 26.0).exp());
+        state.tab_anim += (1.0 - state.tab_anim) * (1.0 - (-dt * 20.0).exp());
         if 1.0 - state.tab_anim < 0.01 {
             state.tab_anim = 1.0;
         } else {
@@ -3744,6 +3786,19 @@ fn toggle_auto_start(state: &mut State) {
 }
 
 /// 开/关活动统计：起停采集线程、落盘，开关本身也会动画
+fn toggle_netproc(state: &mut State) {
+    // 开着但没跑起来（上次 UAC 被拒 / 助手被杀）：再点一次就当「重连」
+    if state.netproc_enabled && !crate::netproc_running() {
+        crate::netproc_retry();
+        return;
+    }
+    state.netproc_enabled = !state.netproc_enabled;
+    let enabled = state.netproc_enabled;
+    // 开关落在设置文件里，由主窗口那边真正启停采集
+    crate::apply_netproc_enabled(enabled);
+    start_anim(state.hwnd);
+}
+
 fn toggle_stats(state: &mut State) {
     state.stats_enabled = !state.stats_enabled;
     crate::apply_stats_enabled(state.stats_enabled);
@@ -3968,7 +4023,7 @@ unsafe extern "system" fn dialog_proc(
             if state.tab == 2 {
                 let header = (64.0 * state.scale).round() as i32;
                 let top_gap = (56.0 * state.scale).round() as i32;
-                let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * state.scale).round() as i32;
+                let slide = ((1.0 - state.tab_anim) * 36.0 * state.tab_dir * state.scale).round() as i32;
                 let ex = point.x - slide;
                 let ey = point.y - (header - top_gap);
                 if let Some(embed) = state.history.as_mut() {
@@ -4218,7 +4273,7 @@ unsafe extern "system" fn dialog_proc(
                 }
                 let header = (64.0 * state.scale).round() as i32;
                 let top_gap = (56.0 * state.scale).round() as i32;
-                let slide = ((1.0 - state.tab_anim) * 24.0 * state.tab_dir * state.scale).round() as i32;
+                let slide = ((1.0 - state.tab_anim) * 36.0 * state.tab_dir * state.scale).round() as i32;
                 let ex = point.x - slide;
                 let ey = point.y - (header - top_gap);
                 if let Some(embed) = state.history.as_mut() {
@@ -4373,6 +4428,10 @@ unsafe extern "system" fn dialog_proc(
                 }
                 Some(Hit::StatsToggle) => {
                     toggle_stats(state);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                Some(Hit::NetprocToggle) => {
+                    toggle_netproc(state);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 None => {}

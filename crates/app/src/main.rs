@@ -154,8 +154,6 @@ const ID_PANEL_SNAP: usize = 1201;
 const ID_SHOT: usize = 1302;
 const ID_OCR: usize = 1303;
 const ID_GIF: usize = 1304;
-const ID_NETPROC: usize = 1305;
-const ID_NETPROC_RETRY: usize = 1307;
 const ID_QUIT: usize = 1099;
 
 fn main() {
@@ -1778,15 +1776,6 @@ fn show_menu(hwnd: HWND) {
     }
     rows.push(menu::Entry::radio(ID_GAUGE_NONE, "关闭", gauge == "none"));
     rows.push(menu::Entry::separator());
-    rows.push(menu::Entry::checked(
-        ID_NETPROC,
-        "进程明细（悬停看进程）",
-        panel.settings.netproc_enabled,
-    ));
-    if panel.settings.netproc_enabled && netproc::status().0 != netproc::Status::Running {
-        // 上次 UAC 被拒 / 助手被杀了：给一个不用先关再开的「重连」
-        rows.push(menu::Entry::item(ID_NETPROC_RETRY, "重新连接进程明细"));
-    }
     rows.push(menu::Entry::separator());
     rows.push(menu::Entry::item(ID_SETTINGS, "设置…"));
     rows.push(menu::Entry::separator());
@@ -1833,21 +1822,6 @@ fn handle_command(hwnd: HWND, command: usize) {
             ID_GAUGE_MEMORY => panel.set_gauge("mem"),
             ID_GAUGE_AI => panel.set_gauge("ai"),
             ID_GAUGE_NONE => panel.set_gauge("none"),
-            ID_NETPROC => {
-                let enabled = !panel.settings.netproc_enabled;
-                panel.settings.netproc_enabled = enabled;
-                panel.settings.save();
-                if enabled {
-                    // 第一次开会弹一次 UAC：ETW 内核网络事件只有管理员能开
-                    netproc::enable();
-                } else {
-                    netproc::disable();
-                    hint::hide();
-                }
-            }
-            ID_NETPROC_RETRY => {
-                netproc::retry();
-            }
             ID_SETTINGS => {
                 let settings = panel.settings.clone();
                 settings_ui::open(hwnd, &settings);
@@ -2554,6 +2528,37 @@ fn date_label(now: i64) -> String {
     let weekday = ["周四", "周五", "周六", "周日", "周一", "周二", "周三"]
         [(days.rem_euclid(7)) as usize];
     format!("{y} 年 {m} 月 {d} 日 · {weekday}")
+}
+
+/// 进程明细是否真的跑起来了（UAC 被拒 / 助手被杀时为 false）
+pub(crate) fn netproc_running() -> bool {
+    netproc::status().0 == netproc::Status::Running
+}
+
+/// 再点一次「重连」：不用先关再开
+pub(crate) fn netproc_retry() {
+    netproc::retry();
+}
+
+/// 设置页的「进程明细」开关：改设置、落盘、启停 ETW 采集
+pub(crate) fn apply_netproc_enabled(enabled: bool) {
+    unsafe {
+        let hwnd = FindWindowW(wide(CLASS_NAME).as_ptr(), std::ptr::null());
+        if hwnd.is_null() {
+            return;
+        }
+        if let Some(panel) = panel_mut(hwnd) {
+            panel.settings.netproc_enabled = enabled;
+            panel.settings.save();
+        }
+        if enabled {
+            // 第一次开会弹一次 UAC：ETW 内核网络事件只有管理员能开
+            netproc::enable();
+        } else {
+            netproc::disable();
+            hint::hide();
+        }
+    }
 }
 
 /// 统计窗口的「暂停 / 开始记录」：改设置、落盘、起停采集线程

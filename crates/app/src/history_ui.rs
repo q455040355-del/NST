@@ -585,8 +585,11 @@ impl Embed {
             self.size = (width, height);
             settle(&mut self.state);
         }
+        let mut ui = crate::theme::ui();
+        // 嵌进设置窗时底色跟着设置页走（白），卡片靠描边和阴影区分
+        ui.bg = ui.surface;
         let p = Painter {
-            ui: crate::theme::ui(),
+            ui,
             dc,
             width,
             height,
