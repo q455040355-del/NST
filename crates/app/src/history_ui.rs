@@ -522,6 +522,8 @@ pub struct Embed {
     /// 两批数据都到齐了
     done: bool,
     size: (i32, i32),
+    /// 上一次绘制用的缩放（滚动条命中测试要和它对齐）
+    scale: f32,
 }
 
 impl Embed {
@@ -533,6 +535,7 @@ impl Embed {
             rx: None,
             done: false,
             size: (0, 0),
+            scale: 1.0,
         }
     }
 
@@ -577,6 +580,7 @@ impl Embed {
         if width <= 0 || height <= 0 {
             return;
         }
+        self.scale = scale;
         if self.size != (width, height) {
             self.size = (width, height);
             settle(&mut self.state);
@@ -645,6 +649,68 @@ impl Embed {
     pub fn is_loading(&self) -> bool {
         !self.done
     }
+
+    /// 滚轮：一格一行
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        if delta < 0 {
+            self.state.scroll += 1;
+            true
+        } else if self.state.scroll > 0 {
+            self.state.scroll -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 按在明细表滚动条上：开始拖动
+    pub fn begin_drag(&mut self, x: i32, y: i32) -> bool {
+        let Some(bar) = self.state.table_bar else {
+            return false;
+        };
+        let hit = bar.hit(self.scale);
+        if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
+            self.state.table_drag = true;
+            self.state.scroll = bar.scroll_at(y);
+            return true;
+        }
+        false
+    }
+
+    /// 拖动中：滑块跟着鼠标走
+    pub fn drag_to(&mut self, y: i32) -> bool {
+        if !self.state.table_drag {
+            return false;
+        }
+        let Some(bar) = self.state.table_bar else {
+            return false;
+        };
+        let next = bar.scroll_at(y);
+        if next == self.state.scroll {
+            return false;
+        }
+        self.state.scroll = next;
+        true
+    }
+
+    /// 松开：结束拖动
+    pub fn end_drag(&mut self) -> bool {
+        if self.state.table_drag {
+            self.state.table_drag = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.state.table_drag
+    }
+
+    /// 预览用：直接跳到某一行
+    pub fn set_scroll(&mut self, row: usize) {
+        self.state.scroll = row;
+    }
+
 
     /// 鼠标悬停：返回是否需要重画（柱子上的高亮带和提示卡）
     pub fn hover(&mut self, x: i32, y: i32) -> bool {

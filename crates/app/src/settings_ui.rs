@@ -3033,6 +3033,18 @@ pub unsafe fn preview_png(path: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
+    // NST_SETTINGS_SCROLL=3：把用量明细表滚到第 N 行，用来核对滚动
+    if let Ok(v) = std::env::var("NST_SETTINGS_SCROLL") {
+        if let Ok(row) = v.trim().parse::<usize>() {
+            let state = state_of(hwnd);
+            if !state.is_null() {
+                if let Some(embed) = (*state).history.as_mut() {
+                    embed.set_scroll(row);
+                }
+            }
+        }
+    }
+
     // NST_SETTINGS_ANIM=0.4：把标签切换动效停在半路，用来核对滑入的样子
     if let Ok(v) = std::env::var("NST_SETTINGS_ANIM") {
         if let Ok(t) = v.trim().parse::<f32>() {
@@ -3960,7 +3972,11 @@ unsafe extern "system" fn dialog_proc(
                 let ex = point.x - slide;
                 let ey = point.y - (header - top_gap);
                 if let Some(embed) = state.history.as_mut() {
-                    if embed.hover(ex, ey) {
+                    if embed.dragging() {
+                        if embed.drag_to(ey) {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    } else if embed.hover(ex, ey) {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
@@ -4018,6 +4034,17 @@ unsafe extern "system" fn dialog_proc(
                     .unwrap_or(false);
                 if needs {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let state = state_of(hwnd);
+            if !state.is_null() {
+                if let Some(embed) = (*state).history.as_mut() {
+                    if embed.end_drag() {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
             }
             0
@@ -4195,6 +4222,12 @@ unsafe extern "system" fn dialog_proc(
                 let ex = point.x - slide;
                 let ey = point.y - (header - top_gap);
                 if let Some(embed) = state.history.as_mut() {
+                    // 先看是不是按在明细表滚动条上（按下即跳，之后跟着拖）
+                    if embed.begin_drag(ex, ey) {
+                        SetCapture(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
                     if embed.click(ex, ey) {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
@@ -4356,6 +4389,10 @@ unsafe extern "system" fn dialog_proc(
                 }
                 (*state).slider_drag = false;
                 (*state).scroll_drag = false;
+                // 明细表滚动条松开
+                if let Some(embed) = (*state).history.as_mut() {
+                    embed.end_drag();
+                }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
@@ -4373,6 +4410,20 @@ unsafe extern "system" fn dialog_proc(
                 bottom: 0,
             };
             GetClientRect(hwnd, &mut client);
+
+            // 「用量历史」标签里滚轮滚的是明细表，不是设置内容
+            if state.tab == 2 {
+                let delta = ((wparam >> 16) as i16) as i32;
+                let needs = state
+                    .history
+                    .as_mut()
+                    .map(|embed| embed.wheel(delta))
+                    .unwrap_or(false);
+                if needs {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
 
             let max = max_scroll(state, client);
             if max == 0 {
