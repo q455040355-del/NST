@@ -164,8 +164,6 @@ enum Hit {
     /// 顶部标签页：0 显示设置 / 1 活动统计
     Tab(usize),
     Update,
-    /// 页脚「活动统计…」
-    Stats,
     /// 「翻译」区块右上角的总开关
     TrToggle,
     TrTarget,
@@ -551,8 +549,6 @@ struct Layout {
     auto_start: RECT,
     /// 页脚「检查更新」按钮
     update: RECT,
-    /// 页脚「活动统计…」按钮
-    stats: RECT,
     /// 页脚「活动统计」开关（在开机自启右边）
     stats_toggle: RECT,
     /// 翻译区块：两颗服务商胶囊 + 三个输入框
@@ -814,13 +810,6 @@ fn layout(state: &State, client: RECT) -> Layout {
             left: done.left - s(12.0, scale) - s(104.0, scale),
             top: done.top,
             right: done.left - s(12.0, scale),
-            bottom: done.bottom,
-        },
-        // 再往左一格：活动统计（口径差、不挡「检查更新」）
-        stats: RECT {
-            left: done.left - s(232.0, scale),
-            top: done.top,
-            right: done.left - s(128.0, scale),
             bottom: done.bottom,
         },
     }
@@ -2229,36 +2218,6 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
 
     // 页脚左边：开机自启（放在这里就不用让内容区再长一行、也不会多出滚动条）
     {
-        // 活动统计（页脚右侧，检查更新左边）
-        {
-            let area = l.stats;
-            let hovered = state.hover == Some(Hit::Stats);
-            let (fill, border) = if hovered {
-                (c.chip_hover, c.chip_hover)
-            } else {
-                (c.chip, mix_white(c.border, 0.05))
-            };
-            p.round(
-                area.left,
-                area.top + p.s(4.0),
-                area.right,
-                area.bottom - p.s(4.0),
-                p.s(8.0),
-                fill,
-                border,
-            );
-            p.text(
-                "活动统计…",
-                state.fonts.value,
-                if hovered { c.text } else { c.text2 },
-                area.left,
-                area.top,
-                area.right,
-                area.bottom,
-                DT_CENTER_ALIGN,
-            );
-        }
-
         // 检查更新（页脚右侧，紧挨「完成」）
         let area = l.update;
         let hovered = state.hover == Some(Hit::Update);
@@ -3125,9 +3084,6 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     if contains(&l.update, point) {
         return Some(Hit::Update);
     }
-    if contains(&l.stats, point) {
-        return Some(Hit::Stats);
-    }
     if contains(&l.stats_toggle, point) {
         return Some(Hit::StatsToggle);
     }
@@ -3838,8 +3794,16 @@ unsafe extern "system" fn dialog_proc(
             };
             GetClientRect(hwnd, &mut client);
             let l = layout(&*state, client);
-            // 顶部空白 + 标题区域都能拖窗口（关闭按钮除外）
-            if point.y < s(64.0, (*state).scale) && !contains(&l.close, point) {
+            // 标签条要能点，不能当成标题栏拖动（否则点「活动统计」只会拖动窗口）
+            let tab_w = s(120.0, (*state).scale);
+            let tab_left = s(24.0, (*state).scale);
+            let tab_right = tab_left + 2 * tab_w + s(6.0, (*state).scale);
+            let in_tabs = point.y >= s(16.0, (*state).scale)
+                && point.y <= s(56.0, (*state).scale)
+                && point.x >= tab_left
+                && point.x <= tab_right;
+            // 顶部空白 + 标题区域都能拖窗口（关闭按钮和标签条除外）
+            if point.y < s(64.0, (*state).scale) && !in_tabs && !contains(&l.close, point) {
                 return HTCAPTION as LRESULT;
             }
             HTCLIENT as LRESULT
@@ -4185,12 +4149,6 @@ unsafe extern "system" fn dialog_proc(
                 }
                 Some(Hit::Update) => {
                     crate::update::check(state.parent);
-                    return 0;
-                }
-                Some(Hit::Stats) => {
-                    // 页脚这个按钮现在就是「切到活动统计标签」
-                    switch_tab(state, 1);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
                 Some(Hit::StatsToggle) => {

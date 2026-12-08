@@ -156,8 +156,6 @@ const ID_OCR: usize = 1303;
 const ID_GIF: usize = 1304;
 const ID_NETPROC: usize = 1305;
 const ID_NETPROC_RETRY: usize = 1307;
-const ID_STATS: usize = 1308;
-const ID_STATS_TOGGLE: usize = 1309;
 const ID_QUIT: usize = 1099;
 
 fn main() {
@@ -1793,12 +1791,6 @@ fn show_menu(hwnd: HWND) {
     if ai {
         rows.push(menu::Entry::item(ID_HISTORY, "Token 用量历史…"));
     }
-    rows.push(menu::Entry::checked(
-        ID_STATS_TOGGLE,
-        "记录活动统计",
-        panel.settings.stats_enabled,
-    ));
-    rows.push(menu::Entry::item(ID_STATS, "活动统计…"));
     rows.push(menu::Entry::item(ID_SETTINGS, "设置…"));
     rows.push(menu::Entry::separator());
     if panel.settings.shot_enabled {
@@ -1846,17 +1838,6 @@ fn handle_command(hwnd: HWND, command: usize) {
             ID_GAUGE_NONE => panel.set_gauge("none"),
             ID_HISTORY => {
                 history_ui::open(hwnd);
-            }
-            ID_STATS => {
-                // 活动统计现在是设置窗的第二个标签页
-                let settings = panel.settings.clone();
-                settings_ui::open_at(hwnd, &settings, 1);
-            }
-            ID_STATS_TOGGLE => {
-                panel.settings.stats_enabled = !panel.settings.stats_enabled;
-                let enabled = panel.settings.stats_enabled;
-                panel.settings.save();
-                stats_sync(enabled);
             }
             ID_NETPROC => {
                 let enabled = !panel.settings.netproc_enabled;
