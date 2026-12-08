@@ -532,6 +532,8 @@ pub struct Embed {
     cache_dirty: bool,
     /// 只有图表要重画（动画帧、悬停换列）
     chart_dirty: bool,
+    /// 上一帧动画的时间（按墙钟补帧）
+    anim_at: std::time::Instant,
 }
 
 impl Embed {
@@ -546,6 +548,7 @@ impl Embed {
             scale: 1.0,
             cache_dirty: true,
             chart_dirty: true,
+            anim_at: std::time::Instant::now(),
         }
     }
 
@@ -574,6 +577,7 @@ impl Embed {
                             self.done = true;
                         }
                         recalc(&mut self.state);
+                        self.anim_at = std::time::Instant::now();
                         self.cache_dirty = true;
                         got = true;
                     }
@@ -631,9 +635,12 @@ impl Embed {
                 cell.set(n + 1);
                 if n < 40 {
                     crate::debug_log(&format!(
-                        "embed paint#{n} {}us full={full} anim={}",
+                        "embed paint#{n} {}us full={full} anim={} h0={:.0} t={:.2} el={:.2}",
                         t0.elapsed().as_micros(),
-                        self.state.animating
+                        self.state.animating,
+                        self.state.now_heights.first().copied().unwrap_or(0.0),
+                        self.state.spring.value,
+                        self.state.animation_elapsed
                     ));
                 }
             });
@@ -648,6 +655,7 @@ impl Embed {
         self.state.range = index;
         save_prefs(self.state.range, self.state.sources);
         recalc(&mut self.state);
+        self.anim_at = std::time::Instant::now();
         self.cache_dirty = true;
     }
 
@@ -697,19 +705,53 @@ impl Embed {
         false
     }
 
-    /// 推进一帧动画（柱子从旧值长到新值）。返回是否还在动。
-    pub fn tick(&mut self, dt: f64) -> bool {
+    /// 按墙钟推进动画：和独立窗口的 WM_APP_HISTORY_ANIM 同一套插值。
+    ///
+    /// 关键是把 from_stack → to_stack 按弹簧进度插进 now_stack，不然柱子会停在旧值上
+    /// （之前只推进了弹簧、没插值，表现就是「卡在某一页」）。返回是否还在动。
+    pub fn step(&mut self) -> bool {
         if !self.state.animating {
             return false;
         }
-        let dt = dt.clamp(0.0, MAX_STEP);
+        let now = std::time::Instant::now();
+        let dt = now
+            .duration_since(self.anim_at)
+            .as_secs_f64()
+            .clamp(0.0, MAX_STEP);
+        self.anim_at = now;
         self.state.animation_elapsed += dt;
         self.state.spring.step(1.0, dt);
+
         if self.state.animation_elapsed >= SPRING_MAX_DURATION || self.state.spring.settled(1.0) {
             settle(&mut self.state);
+            self.chart_dirty = true;
             return false;
         }
+
+        // 柱子用原始 t（允许回弹），坐标轴最大值把 t 夹在 [0, 1.1]，别让刻度跟着过冲
+        let t = self.state.spring.value as f32;
+        let axis_t = t.clamp(0.0, 1.1);
+        self.state.max_now =
+            self.state.max_from + (self.state.max_to - self.state.max_from) * axis_t;
+        let mut rows = Vec::with_capacity(self.state.to_stack.len());
+        for (index, to_row) in self.state.to_stack.iter().enumerate() {
+            let from_row = self.state.from_stack.get(index);
+            let mut row = Vec::with_capacity(to_row.len());
+            for (slot, to) in to_row.iter().enumerate() {
+                let from = from_row.and_then(|r| r.get(slot)).copied().unwrap_or(0.0);
+                row.push((from + (to - from) * t).max(0.0));
+            }
+            rows.push(row);
+        }
+        self.state.now_heights = rows.iter().map(|row| row.iter().sum()).collect();
+        self.state.now_stack = rows;
+        self.chart_dirty = true;
         true
+    }
+
+    /// 需要定时器继续跑吗（动画中或数据还在加载）
+    pub fn needs_timer(&self) -> bool {
+        self.state.animating || !self.done
     }
 
     /// 数据还在加载？

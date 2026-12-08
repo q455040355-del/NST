@@ -35,6 +35,8 @@ const POPUP_CLASS: &str = "NetSpeedTaskbarRs.Settings.Popup";
 const WM_APP_PICK: u32 = WM_APP + 0x31;
 /// 动效的一帧（后台线程投递）
 const WM_APP_ANIM: u32 = WM_APP + 0x36;
+/// 「用量历史」数据还在加载时的轮询定时器：慢速、不占 60fps
+const TIMER_HISTORY: usize = 0x51;
 /// 模型列表拉回来了（lparam 是 Box<Result<Vec<(id, name)>, String>>）
 const WM_APP_MODELS: u32 = WM_APP + 0x37;
 /// 连接测试的结果回来了（lparam 是 Box<Result<String, String>>）
@@ -3081,6 +3083,7 @@ pub unsafe fn preview_png(path: &str) -> bool {
             if let Some(embed) = (*state).history.as_mut() {
                 embed.click_range(2);
             }
+            SetTimer(hwnd, TIMER_HISTORY, 16, None);
             start_anim(hwnd);
             let t0 = std::time::Instant::now();
             while t0.elapsed() < std::time::Duration::from_millis(600) {
@@ -3741,17 +3744,6 @@ fn advance_anim(state: &mut State) {
     }
 
     // 「用量历史」标签：把后台加载的数据抽进来，没齐就继续跑动画线程
-    if state.tab == 2 {
-        if let Some(embed) = state.history.as_mut() {
-            embed.pump();
-            if embed.tick(dt as f64) {
-                busy = true;
-            }
-            if embed.is_loading() {
-                busy = true;
-            }
-        }
-    }
 
     ANIM_ACTIVE.store(busy, Ordering::Relaxed);
     unsafe {
@@ -3798,6 +3790,14 @@ fn switch_tab(state: &mut State, tab: usize) {
         _ => {}
     }
     state.scroll = 0;
+    unsafe {
+        if tab == 2 {
+            // 数据是后台线程分批送来的，200ms 看一次就够，别拿 60fps 动画线程去转
+            SetTimer(state.hwnd, TIMER_HISTORY, 200, None);
+        } else {
+            KillTimer(state.hwnd, TIMER_HISTORY);
+        }
+    }
     start_anim(state.hwnd);
     unsafe {
         InvalidateRect(state.hwnd, std::ptr::null(), 0);
@@ -4309,8 +4309,8 @@ unsafe extern "system" fn dialog_proc(
                         return 0;
                     }
                     if embed.click(ex, ey) {
-                        // 换区间/来源有柱形动画，得让动画线程跑起来
-                        start_anim(state.hwnd);
+                        // 换区间/来源有柱形动画：交给定时器按墙钟推进
+                        SetTimer(hwnd, TIMER_HISTORY, 16, None);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
@@ -4524,6 +4524,30 @@ unsafe extern "system" fn dialog_proc(
                 state.scroll = next;
                 state.hover = None;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_HISTORY {
+                let state = state_of(hwnd);
+                if !state.is_null() && (*state).tab == 2 {
+                    let mut keep = false;
+                    let mut fast = false;
+                    if let Some(embed) = (*state).history.as_mut() {
+                        embed.pump();
+                        // 柱子动画按墙钟推进；数据还在加载就继续慢速轮询
+                        fast = embed.step();
+                        keep = embed.needs_timer();
+                    }
+                    if keep {
+                        SetTimer(hwnd, TIMER_HISTORY, if fast { 16 } else { 200 }, None);
+                    } else {
+                        KillTimer(hwnd, TIMER_HISTORY);
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                } else {
+                    KillTimer(hwnd, TIMER_HISTORY);
+                }
             }
             0
         }
