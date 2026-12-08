@@ -815,13 +815,14 @@ impl Embed {
     pub fn wheel(&mut self, delta: i32) -> bool {
         if delta < 0 {
             self.state.scroll += 1;
-            true
         } else if self.state.scroll > 0 {
             self.state.scroll -= 1;
-            true
         } else {
-            false
+            return false;
         }
+        // 明细表在整页里，滚动要整页重画（缓存里还是旧行）
+        self.cache_dirty = true;
+        true
     }
 
     /// 按在明细表滚动条上：开始拖动
@@ -833,6 +834,7 @@ impl Embed {
         if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
             self.state.table_drag = true;
             self.state.scroll = bar.scroll_at(y);
+            self.cache_dirty = true;
             return true;
         }
         false
@@ -851,6 +853,7 @@ impl Embed {
             return false;
         }
         self.state.scroll = next;
+        self.cache_dirty = true;
         true
     }
 
