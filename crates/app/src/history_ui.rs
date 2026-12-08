@@ -609,6 +609,13 @@ impl Embed {
         }
         self.scale = scale;
 
+        // 自愈：动画没被推进（线程/定时器卡住）就不要停在旧数据上，下一帧直接到位。
+        // 否则用户会看到「换了区间但画面没变」——这正是之前的症状。
+        if self.state.animating && self.anim_at.elapsed().as_millis() > 250 {
+            settle(&mut self.state);
+            self.cache_dirty = true;
+        }
+
         // 整页画进自己的缓存位图：动画帧只重画图表那一块，不然每帧都要重排文字和卡片，
         // 60fps 根本跟不上（这就是之前卡顿的原因）
         let Some(cache) = back_buffer(width, height) else {
