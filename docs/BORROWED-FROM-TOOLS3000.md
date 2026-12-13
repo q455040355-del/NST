@@ -24,7 +24,7 @@
 | 剪贴板持久化 | Rust 原子持久化引擎，重启不丢 | SQLite + 内容哈希去重 + 300 条上限 | [clip.rs](crates/core/src/clip.rs) |
 | 快捷键冲突可见 | 设置里实时检测冲突 | 注册失败记原因，改键后当场弹窗说明 | `register_hotkeys` / `note_hotkey` |
 | 区域快照复用 | `Shift+F1` 重复上次区域、区域预设 | `Shift+F1` 直接按上次选区再截一张 | [shot/mod.rs](crates/app/src/shot/mod.rs) |
-| 智能滚动长截图 | 自动滚动 + 无缝拼接 + 到顶/到底自动收 | 只保留**手动滚动**拼接 + 停滞/上限收尾（自动投滚轮已按用户要求移除） | [scroll.rs](crates/app/src/scroll.rs) |
+| 智能滚动长截图 | 自动滚动（自适应步长保 20% 重叠）+ 上下固定栏剥离 + 多频带共识匹配 + 自动/手动无缝交接 + 触底驻留 | 同一套做法按我们的「行签名 + 像素核对」重写：`SendInput` 投真实滚轮（带 `NSTS` 标记）、按内容位移判断用户介入并让位、吸顶/悬浮条只保留一份、往上滚时前插且下行回来不重复 | [scroll.rs](crates/app/src/scroll.rs) |
 | 自动运镜录屏 | Studio：点击聚焦缩放、弹簧跟随 | 采集层虚拟相机（1.5×、临界阻尼、死区） | [gifrec.rs](crates/app/src/gifrec.rs) |
 | 双击 Ctrl 演示放大 | ZoomIt 式静态抓图放大、点击穿透 | 同一套思路 2.2×，轮询双击不装钩子 | [presenter.rs](crates/app/src/presenter.rs) |
 | 轻量独立看图器 | <2 MB Rust + Direct2D 的 Picasa 复刻 | 461 KB Rust + GDI，PNG/JPG/BMP，右键菜单按需挂 | [crates/viewer](crates/viewer/src/main.rs) |

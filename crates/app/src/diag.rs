@@ -128,7 +128,8 @@ fn build_report(panel: Option<&crate::panel::Panel>) -> String {
             crate::netproc_running()
         ));
         out.push_str(&format!(
-            "附加功能        : 剪贴板={} 演示放大={}（{}%） 看图器={} 自动运镜={}\n",
+            "附加功能        : 自动滚动={} 剪贴板={} 演示放大={}（{}%） 看图器={} 自动运镜={}\n",
+            s.scroll_auto,
             s.clipboard_enabled,
             s.presenter_zoom,
             s.presenter_zoom_level,

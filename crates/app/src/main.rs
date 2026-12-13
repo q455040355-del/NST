@@ -102,6 +102,8 @@ const HOTKEY_GIF: i32 = 3;
 const HOTKEY_CLIP: i32 = 4;
 /// 重复上次截图区域（Shift+F1）
 const HOTKEY_SHOT_REPEAT: i32 = 5;
+/// 滚动长截图直通车（Ctrl+Shift+W）
+const HOTKEY_SCROLL: i32 = 6;
 const TRAY_ID: u32 = 1;
 
 thread_local! {
@@ -450,10 +452,10 @@ fn main() {
         // 演示放大：开着才起「双击 Ctrl」的检测线程；倍率读设置
         presenter::set_enabled(hwnd, settings.presenter_zoom);
         presenter::set_zoom(settings.presenter_zoom_level as u32);
+        // 滚动截图：默认自动滚（设置里能关），每次起会话读一次
+        scroll::set_auto(settings.scroll_auto);
         // 剪贴板历史：开着才挂监听（默认关，关着不碰剪贴板、不建库）
         clip_ui::set_enabled(hwnd, settings.clipboard_enabled);
-        // 演示放大：开着才起「双击 Ctrl」的检测线程
-        presenter::set_enabled(hwnd, settings.presenter_zoom);
         // 看图器的右键菜单跟着设置走：程序换了目录，菜单里的路径也要更新
         if settings.viewer_enabled {
             install_viewer_menu();
@@ -1695,6 +1697,9 @@ unsafe extern "system" fn wnd_proc(
                 HOTKEY_SHOT_REPEAT if settings.shot_enabled && !controller => {
                     shot::request_repeat(hwnd)
                 }
+                HOTKEY_SCROLL if settings.shot_enabled && !controller => {
+                    shot::request_scroll(hwnd)
+                }
                 HOTKEY_OCR if settings.ocr_enabled && !controller => shot::request_ocr(hwnd),
                 HOTKEY_GIF if settings.gif_enabled && !controller => {
                     // 录着就停，没录就开始选区
@@ -2118,6 +2123,7 @@ fn register_hotkeys(hwnd: HWND) {
         UnregisterHotKey(hwnd, HOTKEY_GIF);
         UnregisterHotKey(hwnd, HOTKEY_CLIP);
         UnregisterHotKey(hwnd, HOTKEY_SHOT_REPEAT);
+        UnregisterHotKey(hwnd, HOTKEY_SCROLL);
         *HOTKEY_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         if settings.clipboard_enabled {
@@ -2134,6 +2140,10 @@ fn register_hotkeys(hwnd: HWND) {
             // 重复上次区域固定 Shift+F1（不占设置里那颗可编辑的键）
             if let Some((mods, vk)) = parse_hotkey("Shift+F1") {
                 note_hotkey(hwnd, HOTKEY_SHOT_REPEAT, mods, vk, "重复上次截图区域");
+            }
+            // 滚动长截图直通车：Ctrl+Shift+W，框完区域直接开滚
+            if let Some((mods, vk)) = parse_hotkey("Ctrl+Shift+W") {
+                note_hotkey(hwnd, HOTKEY_SCROLL, mods, vk, "滚动长截图");
             }
         }
         if settings.ocr_enabled {
@@ -2406,6 +2416,15 @@ unsafe fn install_viewer_menu() {
 unsafe fn remove_viewer_menu() {
     let key_wide = wide(VIEWER_MENU_KEY);
     RegDeleteTreeW(HKEY_CURRENT_USER, key_wide.as_ptr());
+}
+
+/// 设置里开关「滚动截图自动滚动」：下一次滚动截图生效（会话中途改不影响当前这次）。
+pub(crate) fn apply_scroll_auto(parent: HWND, enabled: bool) {
+    if let Some(panel) = panel_mut(parent) {
+        panel.settings.scroll_auto = enabled;
+        panel.settings.save();
+    }
+    scroll::set_auto(enabled);
 }
 
 /// 设置里开关「录屏自动运镜」：下一次录制生效（只存设置，录制时读）。

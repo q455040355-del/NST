@@ -33,7 +33,7 @@ crates/core   纯逻辑 + Win32 采集，不依赖 UI（settings/ocr 缓存以�
 crates/app    单进程 Win32 自绘 UI（netspeed.exe）
   main.rs     窗口过程、热键、命令分发、冷路径 trim
   shot/       截图覆盖层 + 编辑窗
-  scroll.rs   滚动长截图（手动滚动 + 多帧拼接；不含自动投滚轮）
+  scroll.rs   滚动长截图（SendInput 自动滚 + 多帧拼接 + 固定栏剥离 + 上下双向拼接）
   gifrec.rs   录屏（DXGI 采集 + Media Foundation 编码 + 自动运镜相机）
   clip_ui.rs  剪贴板历史弹窗 + 监听
   presenter.rs 双击 Ctrl 演示放大

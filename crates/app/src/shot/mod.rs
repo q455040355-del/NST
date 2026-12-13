@@ -109,6 +109,8 @@ enum Mode {
     Edit,
     Ocr,
     Gif,
+    /// 滚动长截图：选完区域直接开滚，不用先进编辑窗再点工具栏
+    Scroll,
 }
 
 static mut MODE: Mode = Mode::Edit;
@@ -144,6 +146,11 @@ pub fn request_repeat(panel: HWND) {
 
 pub fn request(panel: HWND) {
     start(panel, Mode::Edit);
+}
+
+/// 滚动长截图直通车（Ctrl+Shift+W）：框完区域直接开始滚，不经过编辑窗
+pub fn request_scroll(panel: HWND) {
+    start(panel, Mode::Scroll);
 }
 
 /// 截图后直接取字（PaddleOCR）
@@ -207,6 +214,7 @@ unsafe fn deliver(panel: HWND, bitmap: Bitmap) {
             GIF_AUTO_ZOOM.load(Ordering::Relaxed),
         ),
         Mode::Edit => open_editor(panel, bitmap, GIF_RECT),
+        Mode::Scroll => crate::scroll::start(panel, bitmap, GIF_RECT),
     }
 }
 

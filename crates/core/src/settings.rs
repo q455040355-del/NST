@@ -78,6 +78,9 @@ pub struct Settings {
     pub gif_seconds: i32,
     /// GIF 录制热键
     pub gif_hotkey: String,
+    /// 滚动截图是否自动滚动（默认开）：由程序往选区下面的窗口投真实滚轮，
+    /// 用户自己滚轮介入时自动让位，到底/停滞时驻留等用户点 ✓
+    pub scroll_auto: bool,
     /// 剪贴板历史（默认关）：开着才挂剪贴板监听、才建 clipboard.db
     pub clipboard_enabled: bool,
     /// 演示放大（默认关）：双击 Ctrl 放大屏幕，Esc 退出
@@ -167,6 +170,7 @@ impl Default for Settings {
             gif_quality: 65,
             gif_seconds: 20,
             gif_hotkey: "Ctrl+Shift+G".to_string(),
+            scroll_auto: true,
             clipboard_enabled: false,
             presenter_zoom: false,
             presenter_zoom_level: DEFAULT_PRESENTER_ZOOM,
@@ -268,6 +272,7 @@ impl Settings {
                     settings.gif_seconds = normalize_seconds(value.trim().parse().unwrap_or(20))
                 }
                 "ShotTopmost" => settings.shot_topmost = parse_bool(value),
+                "ScrollAuto" => settings.scroll_auto = parse_bool(value),
                 "ClipboardEnabled" => settings.clipboard_enabled = parse_bool(value),
                 "PresenterZoom" => settings.presenter_zoom = parse_bool(value),
                 "PresenterZoomLevel" => {
@@ -433,6 +438,7 @@ impl Settings {
         out.push_str(&format!("GifQuality={}\n", self.gif_quality));
         out.push_str(&format!("GifSeconds={}\n", self.gif_seconds));
         out.push_str(&format!("GifHotkey={}\n", self.gif_hotkey));
+        out.push_str(&format!("ScrollAuto={}\n", self.scroll_auto));
         out.push_str(&format!("ClipboardEnabled={}\n", self.clipboard_enabled));
         out.push_str(&format!("PresenterZoom={}\n", self.presenter_zoom));
         out.push_str(&format!(
@@ -924,6 +930,7 @@ mod roundtrip_tests {
         settings.gif_quality = 80;
         settings.gif_seconds = 10;
         settings.gif_hotkey = "Ctrl+Alt+E".to_string();
+        settings.scroll_auto = false;
         settings.presenter_zoom_level = 300;
         settings.shot_topmost = true;
         settings.translate_provider = "deepseek".to_string();
@@ -934,8 +941,13 @@ mod roundtrip_tests {
     }
 
     fn temp_path(name: &str) -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("nst-settings-test-{}-{}", std::process::id(), name));
+        // 放在仓库的 target/ 下而不是系统临时目录：有些沙箱/受限环境只允许
+        // 子进程写工作区，写 %TEMP% 会被静默拒绝，测试就会读到默认值（看起来像丢了字段）
+        let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for part in ["..", "..", "target", "nst-settings-test"] {
+            dir.push(part);
+        }
+        dir.push(format!("{}-{}", std::process::id(), name));
         dir.push("settings.ini");
         dir
     }
@@ -976,6 +988,7 @@ mod roundtrip_tests {
         assert_eq!(loaded.gif_quality, original.gif_quality, "gif_quality");
         assert_eq!(loaded.gif_seconds, original.gif_seconds, "gif_seconds");
         assert_eq!(loaded.gif_hotkey, original.gif_hotkey, "gif_hotkey");
+        assert_eq!(loaded.scroll_auto, original.scroll_auto, "scroll_auto");
         assert_eq!(
             loaded.presenter_zoom_level, original.presenter_zoom_level,
             "presenter_zoom_level"

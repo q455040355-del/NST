@@ -141,7 +141,12 @@ const CONTENT_TOP: f32 = 65.0;
 const CONTENT_BOTTOM: f32 = 690.0;
 
 /// 底部「附加功能」一排胶囊：标签定长，开关状态画在胶囊底色上
-const FEATURES: [&str; 3] = ["剪贴板历史", "双击 Ctrl 放大", "录屏自动运镜"];
+const FEATURES: [&str; 4] = [
+    "自动滚动长截图",
+    "剪贴板历史",
+    "双击 Ctrl 放大",
+    "录屏自动运镜",
+];
 const FEATURE_CHIP_TOP: f32 = 626.0;
 const FEATURE_CHIP_H: f32 = 30.0;
 const FEATURE_CHIP_W: f32 = 164.0;
@@ -455,7 +460,9 @@ struct State {
     /// 活动统计（键鼠 / 历史 / 应用使用）
     stats_enabled: bool,
     shot_enabled: bool,
-    /// 剪贴板历史（底部「附加功能」第一颗胶囊）
+    /// 滚动截图自动滚动（底部「附加功能」第一颗胶囊，默认开）
+    scroll_auto: bool,
+    /// 剪贴板历史（第二颗胶囊）
     clipboard_enabled: bool,
     /// 演示放大（第二颗胶囊）
     presenter_zoom: bool,
@@ -2334,11 +2341,13 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
         );
         for (index, rect) in l.feature_chips.iter().enumerate() {
             let on = match index {
-                0 => state.clipboard_enabled,
-                1 => state.presenter_zoom,
-                2 => state.record_auto_zoom,
+                0 => state.scroll_auto,
+                1 => state.clipboard_enabled,
+                2 => state.presenter_zoom,
+                3 => state.record_auto_zoom,
                 _ => false,
-            };            let hovered = state.hover == Some(Hit::Feature(index));
+            };
+            let hovered = state.hover == Some(Hit::Feature(index));
             let (fill, border, ink) = if on {
                 (c.accent, c.accent, 0x00FF_FFFFu32)
             } else if hovered {
@@ -3163,6 +3172,7 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
             stats_enabled: settings.stats_enabled,
             netproc_enabled: settings.netproc_enabled,
             shot_enabled: settings.shot_enabled,
+            scroll_auto: settings.scroll_auto,
             clipboard_enabled: settings.clipboard_enabled,
             presenter_zoom: settings.presenter_zoom,
             presenter_zoom_level: settings.presenter_zoom_level,
@@ -4195,18 +4205,23 @@ fn toggle_gif(state: &mut State) {
 /// 底部「附加功能」胶囊：点一下切换，立刻生效并落盘
 fn toggle_feature(state: &mut State, index: usize) {
     match index {
-        // 0 = 剪贴板历史
+        // 0 = 自动滚动长截图
         0 => {
+            state.scroll_auto = !state.scroll_auto;
+            crate::apply_scroll_auto(state.parent, state.scroll_auto);
+        }
+        // 1 = 剪贴板历史
+        1 => {
             state.clipboard_enabled = !state.clipboard_enabled;
             crate::apply_clipboard_enabled(state.parent, state.clipboard_enabled);
         }
-        // 1 = 演示放大
-        1 => {
+        // 2 = 演示放大
+        2 => {
             state.presenter_zoom = !state.presenter_zoom;
             crate::apply_presenter_zoom(state.parent, state.presenter_zoom);
         }
-        // 2 = 录屏自动运镜
-        2 => {
+        // 3 = 录屏自动运镜
+        3 => {
             state.record_auto_zoom = !state.record_auto_zoom;
             crate::apply_record_auto_zoom(state.parent, state.record_auto_zoom);
         }
