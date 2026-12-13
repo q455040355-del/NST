@@ -170,7 +170,7 @@ impl Default for Settings {
             gif_quality: 65,
             gif_seconds: 20,
             gif_hotkey: "Ctrl+Shift+G".to_string(),
-            scroll_auto: true,
+            scroll_auto: false,
             clipboard_enabled: false,
             presenter_zoom: false,
             presenter_zoom_level: DEFAULT_PRESENTER_ZOOM,
@@ -272,7 +272,9 @@ impl Settings {
                     settings.gif_seconds = normalize_seconds(value.trim().parse().unwrap_or(20))
                 }
                 "ShotTopmost" => settings.shot_topmost = parse_bool(value),
-                "ScrollAuto" => settings.scroll_auto = parse_bool(value),
+                // V2：自动滚动改成默认关（用户明确不需要）。旧键 ScrollAuto 不再读，
+                // 让它落到 extra 里，这样老配置里那个 true 不会再把自动滚动打开。
+                "ScrollAutoV2" => settings.scroll_auto = parse_bool(value),
                 "ClipboardEnabled" => settings.clipboard_enabled = parse_bool(value),
                 "PresenterZoom" => settings.presenter_zoom = parse_bool(value),
                 "PresenterZoomLevel" => {
@@ -438,7 +440,7 @@ impl Settings {
         out.push_str(&format!("GifQuality={}\n", self.gif_quality));
         out.push_str(&format!("GifSeconds={}\n", self.gif_seconds));
         out.push_str(&format!("GifHotkey={}\n", self.gif_hotkey));
-        out.push_str(&format!("ScrollAuto={}\n", self.scroll_auto));
+        out.push_str(&format!("ScrollAutoV2={}\n", self.scroll_auto));
         out.push_str(&format!("ClipboardEnabled={}\n", self.clipboard_enabled));
         out.push_str(&format!("PresenterZoom={}\n", self.presenter_zoom));
         out.push_str(&format!(
