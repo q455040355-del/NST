@@ -105,6 +105,22 @@ foreach ($tool in @("git", "cargo")) {
     }
 }
 
+# 工具链：rust-toolchain.toml 只钉了 channel，没说 host。本机 rustup 的默认 host 是
+# x86_64-pc-windows-gnu，不显式指定的话 cargo 会去下载 gnu 工具链、然后编译失败
+# （2026-12 发 0.1.139 时就卡在这）。这里按 channel 补上 msvc 三元组，
+# 调用方已经自己设了 RUSTUP_TOOLCHAIN 就不覆盖。
+if (-not $env:RUSTUP_TOOLCHAIN) {
+    $toolchainFile = Join-Path $root "rust-toolchain.toml"
+    if (Test-Path $toolchainFile) {
+        $match = Select-String -Path $toolchainFile -Pattern 'channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($match) {
+            $channel = $match.Matches[0].Groups[1].Value
+            $env:RUSTUP_TOOLCHAIN = "$channel-x86_64-pc-windows-msvc"
+            Step "工具链：$($env:RUSTUP_TOOLCHAIN)（取自 rust-toolchain.toml）"
+        }
+    }
+}
+
 $branch = Capture git @("rev-parse", "--abbrev-ref", "HEAD")
 if ($branch -ne "main") {
     Fail "当前在分支 $branch，发版只允许从 main"

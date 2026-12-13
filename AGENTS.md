@@ -18,6 +18,9 @@ RUSTUP_TOOLCHAIN=nightly-2026-09-08-x86_64-pc-windows-msvc cargo build --release
 - `update::tests::fetch_latest_release` 是唯一要联网的测试，离线环境用 `-- --skip fetch_latest_release`。
 - UI 冒烟要真实桌面会话：`powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1`。
 - 发版走 `scripts\release.ps1`（打 tag → CI 出 zip + exe + `SHA256SUMS.txt`）。
+  脚本会自己从 `rust-toolchain.toml` 补 `-x86_64-pc-windows-msvc`，不用手动 export。
+- **`scripts\*.ps1` 必须带 UTF-8 BOM**：Windows PowerShell 5.1 没有 BOM 时按 ANSI 读，
+  中文全变乱码、语法直接报错。用脚本改这些文件要记得补回 `EF BB BF`（编辑器/工具常会吃掉）。
 
 ## 结构
 
