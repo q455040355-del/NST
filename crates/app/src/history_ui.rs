@@ -412,8 +412,7 @@ fn ui_scale() -> f32 {
 }
 
 fn prefs_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|dir| PathBuf::from(dir).join("NetSpeedTaskbar").join("history-prefs.txt"))
+    Some(netspeed_core::paths::data_dir().join("history-prefs.txt"))
 }
 
 /// 上次的 (区间, 来源位掩码)。读不到就用「今天 / 全部」。
@@ -670,6 +669,20 @@ impl Embed {
             });
         }
         Some(dirty)
+    }
+
+    /// 调用方整页重画时用（切 tab、窗口重绘、重新显示）：
+    /// 缓存里可能已经有正确内容，但调用方的画布刚被刷成底色——必须整张贴回去，
+    /// 否则就是「切到用量历史，只有图表那块有内容、其它地方一片空白」。
+    pub unsafe fn paint_full(
+        &mut self,
+        dc: HDC,
+        width: i32,
+        height: i32,
+        scale: f32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        self.cache_dirty = true;
+        self.paint(dc, width, height, scale)
     }
 
     /// 预览/自检用：明细表滚动条的命中区

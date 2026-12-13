@@ -1,9 +1,10 @@
-//! 滚动截图：选区固定，用户自己滚轮，程序只负责「抓帧 + 按重叠拼成长图」。
+//! 滚动截图：选区固定，程序自动（或用户自己）滚轮，只负责「抓帧 + 按重叠拼成长图」。
 //!
 //! 流程：编辑窗点「滚动截图」→ 关掉编辑窗、按那块区域起一个会话
 //! → 选区外套一圈蓝框 + 选区里下沿浮一个胶囊（✓ 结束 / × 放弃）
-//! → 用户自己往下滚，程序每 80ms 抓一帧、用行签名 + 逐像素比对找重叠，只接新行
-//! → 点 ✓ 用拼好的长图回到编辑窗；点 × 把原来那张截图还回去。
+//! → 自动模式下程序往选区下面的窗口投滚轮、边滚边抓帧（也可以自己滚，两者不冲突）
+//! → 抓不动了（连续几轮没有新内容）自动收工；点 ✓ 也能立刻结束
+//! → 用行签名 + 逐像素比对找重叠，只接新行；最后用拼好的长图回到编辑窗。
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 
@@ -328,6 +329,7 @@ fn correlation(a: &[[u8; SIG]], b: &[[u8; SIG]], k: i32) -> f32 {
     (cov / (va.sqrt() * vb.sqrt())) as f32
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pushed {
     /// 接进了新内容
     Appended,
@@ -1089,6 +1091,7 @@ pub unsafe fn start(panel: HWND, first: Bitmap, rect: (i32, i32, i32, i32)) {
             // 快了再慢慢收回来。滚得快的时候多抓几帧，才不会整段漏掉。
             let started = std::time::Instant::now();
             let mut interval_us = MIN_SCROLL_INTERVAL_US;
+
             while !STOP.load(Ordering::SeqCst) {
                 let tick = std::time::Instant::now();
                 let mut cost_us = 0u64;
@@ -1117,6 +1120,7 @@ pub unsafe fn start(panel: HWND, first: Bitmap, rect: (i32, i32, i32, i32)) {
                         }
                     }
                 }
+
                 if stitcher.full() {
                     crate::debug_log("scroll: 到长图上限，收工");
                     if HINT.swap(3, Ordering::SeqCst) != 3 {
@@ -1651,6 +1655,15 @@ pub unsafe fn selftest(spec: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pushed_variants_are_comparable() {
+        // Pushed 要能比较和拷贝：抓帧循环里按它决定提示文字
+        assert!(matches!(Pushed::Appended, Pushed::Appended));
+        assert!(!matches!(Pushed::Appended, Pushed::Lost));
+        let copied = Pushed::Unchanged;
+        assert!(matches!(copied, Pushed::Unchanged));
+    }
 
     fn frame(width: i32, height: i32, top_row: i32) -> Bitmap {
         let mut bitmap = Bitmap {

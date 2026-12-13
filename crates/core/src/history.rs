@@ -334,14 +334,12 @@ struct Index {
 
 impl Index {
     fn dir() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("NetSpeedTaskbar").join("index"))
+        Some(crate::paths::data_dir().join("index"))
     }
 
     /// v1 的单文件索引（只在迁移时读一次）
     fn legacy_path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("NetSpeedTaskbar").join("usage-index.bin"))
+        Some(crate::paths::data_dir().join("usage-index.bin"))
     }
 
     fn shard_path(day: i64) -> Option<PathBuf> {

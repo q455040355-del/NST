@@ -718,7 +718,13 @@ const RANGE_ROW_H: f32 = 30.0;
 /// 应用排行：第一行顶部、行高、「已排除」提示那一行
 const APP_RANK_TOP: f32 = 128.0;
 const APP_RANK_H: f32 = 46.0;
-const APP_NOTICE_Y: (f32, f32) = (366.0, 390.0);
+const APP_NOTICE_Y: (f32, f32) = (404.0, 428.0);
+
+/// 排行最多画几行：128..404 之间放得下 6 行，再往下就是「小时分布」的标题了。
+/// 以前这里没有上限，装的应用一多，列表会直接盖在柱状图和口径说明上。
+fn rank_capacity() -> usize {
+    (((APP_NOTICE_Y.0 - APP_RANK_TOP) / APP_RANK_H).floor() as usize).max(1)
+}
 
 
 struct Painter<'a> {
@@ -1738,8 +1744,9 @@ unsafe fn page_apps(p: &Painter, snap: &Snapshot) {
     );
     let apps = snap.visible_apps();
     let total: u64 = apps.iter().map(|a| a.1 as u64).sum();
-    let mut ry = 128.0;
-    for (name, secs, active) in &apps {
+    let capacity = rank_capacity();
+    let mut ry = APP_RANK_TOP;
+    for (name, secs, active) in apps.iter().take(capacity) {
         let icon = name.chars().next().unwrap_or('·').to_string();
         p.fill(254.0, ry + 2.0, 20.0, 20.0, pal.rule2);
         p.text(p.f.tiny, pal.ink2, &icon, 254.0, ry + 2.0, 20.0, 20.0, 1);
@@ -1762,22 +1769,21 @@ unsafe fn page_apps(p: &Painter, snap: &Snapshot) {
         ry += 46.0;
     }
 
-    // 「已排除 N 个」提示（点一下全部恢复）
+    // 提示行：「还有 N 个没显示」和「已排除 N 个」共用这一行
+    let hidden = apps.len().saturating_sub(capacity);
+    let mut notes: Vec<String> = Vec::new();
+    if hidden > 0 {
+        notes.push(format!("还有 {hidden} 个应用没显示（总排行见「用量历史」）"));
+    }
     if !snap.excluded.is_empty() {
+        notes.push(format!(
+            "已排除 {} 个 · 右键排行里的应用可排除 · 点这里全部恢复",
+            snap.excluded.len()
+        ));
+    }
+    if !notes.is_empty() {
         let (y1, y2) = APP_NOTICE_Y;
-        p.text(
-            p.f.tiny,
-            pal.ink3,
-            &format!(
-                "已排除 {} 个应用 · 右键排行里的应用可排除 · 点这里全部恢复",
-                snap.excluded.len()
-            ),
-            254.0,
-            y1,
-            420.0,
-            y2 - y1,
-            0,
-        );
+        p.text(p.f.tiny, pal.ink3, &notes.join(" · "), 254.0, y1, 420.0, y2 - y1, 0);
     }
 
     // 今日小时分布（应用前台时长，不是按键）
@@ -1785,7 +1791,7 @@ unsafe fn page_apps(p: &Painter, snap: &Snapshot) {
         p,
         254.0,
         420.0,
-        400.0,
+        440.0,
         &format!("{}小时分布 · 前台时长", snap.scope()),
     );
     let app_hours = snap.app_hours_now();
@@ -1794,12 +1800,12 @@ unsafe fn page_apps(p: &Painter, snap: &Snapshot) {
     for i in 0..24 {
         let h = (app_hours[i] as f32 / max) * 90.0;
         if h > 0.0 {
-            p.fill(254.0 + i as f32 * step, 512.0 - h, step - 2.0, h, pal.accent2);
+            p.fill(254.0 + i as f32 * step, 552.0 - h, step - 2.0, h, pal.accent2);
         }
     }
-    p.hline(254.0, 420.0, 512.0, pal.rule, 1.0);
+    p.hline(254.0, 420.0, 552.0, pal.rule, 1.0);
     for (i, label) in ["00", "06", "12", "18"].iter().enumerate() {
-        p.text(p.f.tiny, pal.ink3, label, 254.0 + i as f32 * step * 6.0, 516.0, 24.0, 12.0, 0);
+        p.text(p.f.tiny, pal.ink3, label, 254.0 + i as f32 * step * 6.0, 556.0, 24.0, 12.0, 0);
     }
 
     // 右：来源占比
@@ -2133,7 +2139,7 @@ fn hit_app_row(panel: &Panel, x: f32, y: f32) -> Option<Action> {
     if panel.page != 2 || !(254.0..674.0).contains(&x) || y < APP_RANK_TOP {
         return None;
     }
-    let rows = panel.snap.visible_apps().len();
+    let rows = panel.snap.visible_apps().len().min(rank_capacity());
     let index = ((y - APP_RANK_TOP) / APP_RANK_H).floor() as usize;
     if index < rows {
         return Some(Action::ExcludeApp(index));
@@ -2207,5 +2213,25 @@ impl Drop for Offscreen {
             DeleteObject(self.bitmap as *mut _);
             DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_ranking_never_spills_into_the_chart() {
+        // 排行最后一行 + 它自己的占比条，必须落在「已排除 / 还有 N 个」提示行上面
+        let rows = rank_capacity();
+        let bottom = APP_RANK_TOP + rows as f32 * APP_RANK_H;
+        assert!(
+            bottom <= APP_NOTICE_Y.0,
+            "排行 {rows} 行画到 {bottom}，会盖住 {} 开始的提示行",
+            APP_NOTICE_Y.0
+        );
+        // 提示行本身也不能压到下面的柱状图标题（440）和页脚横线（604）
+        assert!(APP_NOTICE_Y.1 <= 440.0, "提示行不能盖住小时分布标题");
+        assert!(rows >= 5, "至少给 5 行，太少还不如不显示");
     }
 }

@@ -22,7 +22,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release -p netspeed-app
+        run: cargo build --release -p netspeed-app -p netspeed-viewer
 
       - name: Package
         shell: pwsh
@@ -31,6 +31,8 @@ jobs:
           $dir = "netspeed-$tag"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item target/release/netspeed.exe $dir
+          # 独立图片查看器（<2MB）：和主程序放在一起，设置里打开「图片查看器」后右键就有它
+          Copy-Item target/release/netspeed-view.exe $dir
           Copy-Item README.md, LICENSE $dir
 
           # 取字（OCR）要用 models/det.onnx 等，仓库里已经带了，必须一起打包，
@@ -60,13 +62,27 @@ jobs:
           Compress-Archive -Path $dir -DestinationPath "netspeed-$tag-win64.zip" -Force
           Get-ChildItem "netspeed-$tag-win64.zip" | Select-Object Name, Length
 
+          # 程序内「检查更新」会先下这个文件校验 exe 再替换：没有它就不更新。
+          # 格式跟 sha256sum 一致（两空格分隔），update.rs 里按空格切、只认 netspeed.exe
+          $exeHash = (Get-FileHash (Join-Path $dir "netspeed.exe") -Algorithm SHA256).Hash.ToLower()
+          $viewHash = (Get-FileHash (Join-Path $dir "netspeed-view.exe") -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash "netspeed-$tag-win64.zip" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  netspeed.exe"
+            "$viewHash  netspeed-view.exe"
+            "$zipHash  netspeed-$tag-win64.zip"
+          ) | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+
       - name: Upload
         uses: softprops/action-gh-release@v2
         with:
-          # zip 给手动下载；单独的 netspeed.exe 给程序内「检查更新」直接下载用
+          # zip 给手动下载；单独的 exe 给程序内「检查更新」直接下载用（看图器跟着一起换）；
+          # SHA256SUMS.txt 是上面几个的校验和，更新时强制核对
           files: |
             netspeed-*.zip
             target/release/netspeed.exe
+            target/release/netspeed-view.exe
+            SHA256SUMS.txt
           # 仓库还没填 license 文件时也能出包；说明里带上提交范围
           generate_release_notes: true
 

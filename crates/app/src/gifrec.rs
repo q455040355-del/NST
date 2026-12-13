@@ -152,6 +152,7 @@ pub unsafe fn start(
     fps: u32,
     quality: u32,
     seconds: u32,
+    auto_zoom: bool,
 ) {
     let (x, y, w, h) = rect;
     if w < 16 || h < 16 || RECORDING.swap(true, Ordering::SeqCst) {
@@ -159,7 +160,7 @@ pub unsafe fn start(
     }
     STOP_MODE.store(0, Ordering::SeqCst);
     crate::debug_log(&format!(
-        "rec start: {x},{y} {w}x{h} fps={fps} quality={quality}"
+        "rec start: {x},{y} {w}x{h} fps={fps} quality={quality} auto_zoom={auto_zoom}"
     ));
     BAR_HOVER.store(9, Ordering::SeqCst);
 
@@ -317,7 +318,21 @@ pub unsafe fn start(
     let panel = panel as usize;
     let border_raw = border as usize;
     let button_raw = button as usize;
-    std::thread::spawn(move || run(panel, x, y, w, h, fps, quality, seconds as u64, border_raw, button_raw));
+    std::thread::spawn(move || {
+        run(
+            panel,
+            x,
+            y,
+            w,
+            h,
+            fps,
+            quality,
+            seconds as u64,
+            border_raw,
+            button_raw,
+            auto_zoom,
+        )
+    });
 }
 
 unsafe extern "system" fn border_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -666,6 +681,98 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 // ---------------------------------------------------------------- 采集 + 编码
 
 /// 一个屏幕区域的采集器（DIB 只建一次）
+/// 自动运镜：一个跟着鼠标走的「虚拟相机」。
+///
+/// 只改变「从源画面里取哪一块」：取一块比选区小的区域再放大到输出尺寸，等于镜头推近。
+/// 相机位置用临界阻尼弹簧跟随鼠标，开录后再从 1.0 缓缓推到目标倍率，
+/// 所以既不会一上来就看不到上下文，也不会一跳一跳。
+struct Camera {
+    zoom: f32,
+    zoom_vel: f32,
+    /// 相机中心（源像素坐标，相对选区左上角）
+    pos: (f32, f32),
+    vel: (f32, f32),
+    last: std::time::Instant,
+}
+
+/// 推近到多少倍：1.5 倍足够看清代码/按钮，又不会让人失去方向感
+const AUTO_ZOOM: f32 = 1.5;
+
+impl Camera {
+    fn new(width: i32, height: i32) -> Self {
+        Self {
+            zoom: 1.0,
+            zoom_vel: 0.0,
+            pos: (width as f32 / 2.0, height as f32 / 2.0),
+            vel: (0.0, 0.0),
+            last: std::time::Instant::now(),
+        }
+    }
+
+    /// 跟一帧；返回相机是否还在动（在动就必须重画，哪怕桌面完全静止）
+    fn follow(&mut self, cursor: (i32, i32), source: (i32, i32)) -> bool {
+        let now = std::time::Instant::now();
+        let dt = now
+            .duration_since(self.last)
+            .as_secs_f32()
+            .clamp(1.0 / 240.0, 0.2);
+        self.last = now;
+        let (sw, sh) = (source.0.max(1) as f32, source.1.max(1) as f32);
+
+        // 先把倍率推到目标，位置才好算
+        let stiffness = 60.0f32;
+        let damping = 2.0 * stiffness.sqrt();
+        let zoom_acc = stiffness * (AUTO_ZOOM - self.zoom) - damping * self.zoom_vel;
+        self.zoom_vel += zoom_acc * dt;
+        self.zoom = (self.zoom + self.zoom_vel * dt).clamp(1.0, AUTO_ZOOM);
+
+        // 死区：光标在中间那一带就别动相机，画面才不会一直漂
+        let margin_x = sw * 0.2;
+        let margin_y = sh * 0.2;
+        let cx = cursor.0 as f32;
+        let cy = cursor.1 as f32;
+        let inside = cx > margin_x && cx < sw - margin_x && cy > margin_y && cy < sh - margin_y;
+        let target = if inside { self.pos } else { (cx, cy) };
+        let stiffness = 70.0f32;
+        let damping = 2.0 * stiffness.sqrt();
+        let ax = stiffness * (target.0 - self.pos.0) - damping * self.vel.0;
+        let ay = stiffness * (target.1 - self.pos.1) - damping * self.vel.1;
+        self.vel.0 += ax * dt;
+        self.vel.1 += ay * dt;
+        self.pos.0 += self.vel.0 * dt;
+        self.pos.1 += self.vel.1 * dt;
+        // 夹在「放大后的画面刚好盖住选区」的范围里
+        let half_w = sw / (2.0 * self.zoom);
+        let half_h = sh / (2.0 * self.zoom);
+        self.pos.0 = self.pos.0.clamp(half_w, sw - half_w);
+        self.pos.1 = self.pos.1.clamp(half_h, sh - half_h);
+
+        self.vel.0.abs() > 1.0
+            || self.vel.1.abs() > 1.0
+            || (self.zoom - AUTO_ZOOM).abs() > 0.002
+    }
+
+    /// 这一帧要取的源区域（源像素坐标）
+    fn view(&self, source: (i32, i32)) -> (i32, i32, i32, i32) {
+        let (sw, sh) = (source.0.max(1), source.1.max(1));
+        // 选区小到没法放大（理论上 start 会拒绝 <16 的区域，这里兜底）：
+        // clamp 的上下界反过来会 panic，宁可原样返回
+        if sw < 32 || sh < 32 {
+            return (0, 0, sw, sh);
+        }
+        let width = ((sw as f32 / self.zoom).round() as i32).clamp(16, sw);
+        let height = ((sh as f32 / self.zoom).round() as i32).clamp(16, sh);
+        let x = (self.pos.0 - width as f32 / 2.0).round() as i32;
+        let y = (self.pos.1 - height as f32 / 2.0).round() as i32;
+        (
+            x.clamp(0, sw - width),
+            y.clamp(0, sh - height),
+            width,
+            height,
+        )
+    }
+}
+
 struct ScreenGrabber {
     screen: HDC,
     memory: HDC,
@@ -692,6 +799,8 @@ struct ScreenGrabber {
     last_cursor: (usize, i32, i32),
     /// 连续多少帧 DXGI 给的是黑屏
     black_frames: u32,
+    /// 自动运镜（设置里开）；None = 不做镜头运动，直接整块缩放到输出尺寸
+    camera: Option<Camera>,
 }
 
 /// DXGI 偶尔会返回一整片黑（HDR 桌面 / 驱动转换失败），抽样判断一下
@@ -739,7 +848,7 @@ fn mean_luma(pixels: &[u8]) -> f32 {
 
 impl ScreenGrabber {
     /// `width/height` 是屏幕上的选区大小，`out_w/out_h` 是实际写进视频的尺寸（缩放过）
-    fn new(x: i32, y: i32, width: i32, height: i32, out_w: i32, out_h: i32) -> Option<Self> {
+    fn new(x: i32, y: i32, width: i32, height: i32, out_w: i32, out_h: i32, auto_zoom: bool) -> Option<Self> {
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             if screen.is_null() {
@@ -841,6 +950,11 @@ impl ScreenGrabber {
                 last_cursor: (0, 0, 0),
         black_frames: 0,
                 cursor_hot: (0, 0),
+                camera: if auto_zoom {
+                    Some(Camera::new(width, height))
+                } else {
+                    None
+                },
             })
         }
     }
@@ -953,15 +1067,39 @@ impl ScreenGrabber {
                 self.dxgi = None;
                 return false;
             }
-            // 桌面没变 + 光标没动：连 BitBlt/StretchBlt 和 8MB memcmp 都不用做
-            if !fresh && !prev.is_empty() && cursor_key == self.last_cursor {
+            // 自动运镜：相机跟光标（光标坐标换算成源坐标），算出这一帧要取哪一块
+            let mut animating = false;
+            let mut view = (0, 0, sw, sh);
+            if let Some(camera) = self.camera.as_mut() {
+                let cursor = (
+                    info.ptScreenPos.x - origin.0,
+                    info.ptScreenPos.y - origin.1,
+                );
+                animating = camera.follow(cursor, (sw, sh));
+                view = camera.view((sw, sh));
+            }
+
+            // 桌面没变 + 光标没动 + 相机也不动：连 BitBlt/StretchBlt 和 8MB memcmp 都不用做
+            if !fresh && !prev.is_empty() && cursor_key == self.last_cursor && !animating {
                 return false;
             }
             self.last_cursor = cursor_key;
 
             // 缩放录制：直接让 GDI 边抓边缩，比抓完再缩快一倍
-            let ok = if self.width == sw && self.height == sh {
-                BitBlt(self.memory, 0, 0, self.width, self.height, src_dc, sx, sy, SRCCOPY)
+            // 自动运镜时取的是「相机视野」那一小块（比选区小），再放大铺满输出尺寸
+            let (vx, vy, vw, vh) = view;
+            let ok = if self.width == vw && self.height == vh {
+                BitBlt(
+                    self.memory,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    src_dc,
+                    sx + vx,
+                    sy + vy,
+                    SRCCOPY,
+                )
             } else {
                 SetStretchBltMode(self.memory, COLORONCOLOR);
                 StretchBlt(
@@ -971,10 +1109,10 @@ impl ScreenGrabber {
                     self.width,
                     self.height,
                     src_dc,
-                    sx,
-                    sy,
-                    sw,
-                    sh,
+                    sx + vx,
+                    sy + vy,
+                    vw,
+                    vh,
                     SRCCOPY,
                 )
             };
@@ -999,10 +1137,11 @@ impl ScreenGrabber {
                     }
                 }
                 let (hot_x, hot_y) = self.cursor_hot;
-                // 光标位置也要按缩放换算
-                let ratio = self.width as f32 / sw.max(1) as f32;
-                let dx = (((info.ptScreenPos.x - origin.0) as f32 - hot_x as f32) * ratio) as i32;
-                let dy = (((info.ptScreenPos.y - origin.1) as f32 - hot_y as f32) * ratio) as i32;
+                // 光标位置也要按「相机视野 → 输出尺寸」换算
+                let ratio = self.width as f32 / vw.max(1) as f32;
+                let dx = (((info.ptScreenPos.x - origin.0 - vx) as f32) - hot_x as f32) * ratio;
+                let dy = (((info.ptScreenPos.y - origin.1 - vy) as f32) - hot_y as f32) * ratio;
+                let (dx, dy) = (dx as i32, dy as i32);
                 if dx > -32 && dy > -32 && dx < self.width && dy < self.height {
                     DrawIconEx(
                         self.memory,
@@ -1061,6 +1200,7 @@ unsafe fn run(
     limit_seconds: u64,
     border: usize,
     button: usize,
+    auto_zoom: bool,
 ) {
     let (border, button) = (border as HWND, button as HWND);
     // 等遮罩彻底消失、边框画出来（边框在选区外面，不会被录到）
@@ -1078,7 +1218,7 @@ unsafe fn run(
     let out_w = (((width as f32 * out_scale).round() as i32).max(16)) & !15;
     let out_h = (((height as f32 * out_scale).round() as i32).max(16)) & !15;
 
-    let Some(mut grabber) = ScreenGrabber::new(x, y, width, height, out_w, out_h) else {
+    let Some(mut grabber) = ScreenGrabber::new(x, y, width, height, out_w, out_h, auto_zoom) else {
         finish(border, button);
         return;
     };
@@ -1237,6 +1377,10 @@ unsafe fn run(
             drop(Box::from_raw(pointer));
         }
     }
+
+    // 录制收尾：编码线程已 join、帧缓冲已释放，把工作集还给系统
+    // （录制峰值能到几百 MB，不还的话会一直挂在常驻进程上）
+    crate::trim_working_set();
 }
 
 // ---------------------------------------------------------------- MP4 编码（Media Foundation）
@@ -1820,7 +1964,7 @@ pub unsafe fn raw_frame_to_png(spec: &str) -> bool {
     if w < 16 || h < 16 {
         return false;
     }
-    let Some(mut grabber) = ScreenGrabber::new(x, y, w, h, w & !1, h & !1) else {
+    let Some(mut grabber) = ScreenGrabber::new(x, y, w, h, w & !1, h & !1, false) else {
         return false;
     };
     grabber.validate_dxgi(x, y);
@@ -1873,7 +2017,7 @@ pub unsafe fn selftest(spec: &str) -> bool {
     let out_w = (w & !15).max(16);
     let out_h = (h & !15).max(16);
     // 走和正式录制同一条采集路径（ScreenGrabber，含缩放），这样奇偶尺寸/缩放的问题才测得到
-    let Some(mut grabber) = ScreenGrabber::new(x, y, w, h, out_w, out_h) else {
+    let Some(mut grabber) = ScreenGrabber::new(x, y, w, h, out_w, out_h, false) else {
         crate::debug_log("rec test: 采集器创建失败");
         return false;
     };
@@ -2019,6 +2163,57 @@ pub unsafe fn save_and_notify(owner: HWND, output: RecOutput) {
 #[cfg(test)]
 mod rec_pure_tests {
     use super::*;
+
+    /// 相机跟一个时间步：测试里用真实时间推进（dt 有下限，sleep 2~3ms 就够）
+    fn advance(camera: &mut Camera, cursor: (i32, i32), source: (i32, i32), steps: usize) {
+        for _ in 0..steps {
+            camera.follow(cursor, source);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn auto_zoom_camera_starts_wide_then_pushes_in() {
+        let mut camera = Camera::new(1920, 1080);
+        let first = camera.view((1920, 1080));
+        assert_eq!((first.2, first.3), (1920, 1080), "起手应该是原尺寸，先给上下文");
+
+        advance(&mut camera, (1900, 1060), (1920, 1080), 200);
+        let view = camera.view((1920, 1080));
+        assert!(view.2 < 1920, "鼠标到了角落，镜头该推近了：{view:?}");
+        // 视野必须完整落在源画面里
+        assert!(view.0 >= 0 && view.1 >= 0);
+        assert!(view.0 + view.2 <= 1920 && view.1 + view.3 <= 1080);
+        // 推近到 1.5 倍后视野只有 1280 宽：相机中心最多到 (1280, 720)，
+        // 所以「跟到鼠标」的正确表现是**右下角贴边**，而不是中心正好压在鼠标上
+        assert_eq!(view.0 + view.2, 1920, "右边缘要贴住选区右边");
+        assert_eq!(view.1 + view.3, 1080, "下边缘要贴住选区下边");
+    }
+
+    #[test]
+    fn auto_zoom_camera_ignores_small_moves() {
+        let mut camera = Camera::new(1000, 800);
+        // 先让推近过程结束，否则「视野变窄」会被误判成相机在动
+        advance(&mut camera, (500, 400), (1000, 800), 300);
+        let before = camera.pos;
+        advance(&mut camera, (540, 430), (1000, 800), 60);
+        let after = camera.pos;
+        assert!(
+            (before.0 - after.0).abs() <= 1.0 && (before.1 - after.1).abs() <= 1.0,
+            "死区里的小移动不该移动相机：{before:?} → {after:?}"
+        );
+    }
+
+    #[test]
+    fn auto_zoom_view_never_leaves_the_source() {
+        // 极端输入：源很小 / 光标在选区外，视野也不能越界（越界就是黑边）
+        let mut camera = Camera::new(64, 48);
+        advance(&mut camera, (-500, -500), (64, 48), 80);
+        let view = camera.view((64, 48));
+        assert!(view.0 >= 0 && view.1 >= 0);
+        assert!(view.2 >= 16 && view.3 >= 16, "视野不能小到没法编码");
+        assert!(view.0 + view.2 <= 64 && view.1 + view.3 <= 48);
+    }
 
     #[test]
     fn bitrate_stays_inside_the_safe_band() {

@@ -1,9 +1,12 @@
 //! PaddleOCR 取字：用 Apache-2.0 的 `simd-paddle-ocr-rs`（纯 Rust，无 ONNX Runtime）。
 //!
-//! 引擎在后台线程里现建现用（模型加载 ~17ms、识别 ~40ms），不阻塞 UI；
-//! 模型文件放在 exe 旁边的 `models\`（或仓库根的 `models\`，开发时用）。
+//! 引擎会话（模型 + 推理图）**建一次就一直复用**，不再每次取字都重读 7 MB 模型；
+//! 空闲 5 分钟没人取字，后台线程把它连同内存一起放掉，任务栏常驻也不占着不放。
+//! 识别始终在后台线程里跑，不阻塞 UI；模型文件放在 exe 旁边的 `models\`。
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use netspeed_core::table::Table;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
@@ -23,6 +26,86 @@ pub struct OcrOutcome {
     /// 几何上是表格时，按行列还原出来的网格（没有就是普通文字）
     pub table: Option<Table>,
     pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------- 引擎会话（复用 + 空闲回收）
+
+/// 一次建好的识别会话。模型权重、推理图都在里面，重建一次要重读 3 个 .onnx。
+struct Engine {
+    request: simd_paddle_ocr_rs::OcrRequest,
+    last_used: Instant,
+}
+
+/// 空闲这么久还没人来取字，就把引擎放掉：一次取字几十毫秒，没必要为它常驻几十 MB
+const ENGINE_IDLE: Duration = Duration::from_secs(300);
+
+/// 会话是全局的（同一个进程只有一套模型），外面这把锁负责串行化
+static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+/// 识别线程里万一 panic 过，锁会中毒；这里直接接管，不让后面每次取字都跟着失败
+fn engine_slot() -> MutexGuard<'static, Option<Engine>> {
+    ENGINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn build_engine(dir: &std::path::Path) -> Result<simd_paddle_ocr_rs::OcrRequest, String> {
+    use simd_paddle_ocr_rs::{ModelPreset, OcrModelSet};
+
+    let models = OcrModelSet::from_directory(dir, ModelPreset::ChineseV6Tiny, true)
+        .map_err(|err| format!("加载模型失败：{err}"))?;
+    let plan = models
+        .builder()
+        .build()
+        .map_err(|err| format!("构建推理图失败：{err}"))?;
+    plan.request().map_err(|err| format!("创建会话失败：{err}"))
+}
+
+/// 现成的会话上跑一次识别；没有会话就现建一个。
+fn with_engine<T>(
+    run: impl FnOnce(&mut simd_paddle_ocr_rs::OcrRequest) -> Result<T, String>,
+) -> Result<T, String> {
+    start_idle_reaper();
+
+    let Some(dir) = models_dir() else {
+        return Err("找不到 models 目录（需要 det.onnx / cls.onnx / rec.onnx）".to_string());
+    };
+
+    let mut guard = engine_slot();
+    if guard.is_none() {
+        *guard = Some(Engine {
+            request: build_engine(&dir)?,
+            last_used: Instant::now(),
+        });
+    }
+    let engine = guard.as_mut().expect("上面刚保证过有");
+    let outcome = run(&mut engine.request);
+    // 失败的识别也算「用过」：模型已经热了，紧接着重试不用再建一遍
+    engine.last_used = Instant::now();
+    outcome
+}
+
+/// 空闲回收线程：每分钟看一眼，超时就放掉会话并把工作集还给系统。
+/// 只在第一次取字时起，取字关闭 / 从没用过的时候一个线程都不多。
+fn start_idle_reaper() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let expired = {
+                let mut guard = engine_slot();
+                let expired = guard
+                    .as_ref()
+                    .is_some_and(|engine| engine.last_used.elapsed() >= ENGINE_IDLE);
+                if expired {
+                    // 请求本身（以及它持有的模型/工作区）在这里析构
+                    guard.take();
+                }
+                expired
+            };
+            if expired {
+                crate::trim_working_set();
+            }
+        });
+    });
 }
 
 /// 找模型目录：exe 同级 models → 仓库根 models（target/release 往上两级）→ 当前目录 models。
@@ -81,14 +164,6 @@ pub fn recognize_pub(bitmap: &Bitmap) -> Result<String, String> {
 }
 
 fn recognize(bitmap: &Bitmap) -> OcrOutcome {
-    let Some(dir) = models_dir() else {
-        return OcrOutcome {
-            text: String::new(),
-            table: None,
-            error: Some("找不到 models 目录（需要 det.onnx / cls.onnx / rec.onnx）".to_string()),
-        };
-    };
-
     let mut rgb = Vec::with_capacity((bitmap.width * bitmap.height * 3) as usize);
     for pixel in bitmap.pixels.chunks_exact(4) {
         rgb.push(pixel[2]);
@@ -98,45 +173,42 @@ fn recognize(bitmap: &Bitmap) -> OcrOutcome {
 
     let result = (|| -> Result<(String, Option<Table>), String> {
         use simd_paddle_ocr_rs::image::{ImageView, PixelFormat};
-        use simd_paddle_ocr_rs::{ModelPreset, OcrModelSet, RunOptions};
+        use simd_paddle_ocr_rs::RunOptions;
 
-        let models = OcrModelSet::from_directory(&dir, ModelPreset::ChineseV6Tiny, true)
-            .map_err(|err| format!("加载模型失败：{err}"))?;
-        let plan = models.builder().build().map_err(|err| format!("构建推理图失败：{err}"))?;
-        let mut request = plan.request().map_err(|err| format!("创建会话失败：{err}"))?;
+        with_engine(|request| {
+            let view = ImageView::new(
+                &rgb,
+                bitmap.width as usize,
+                bitmap.height as usize,
+                0,
+                PixelFormat::Rgb24,
+            )
+            .map_err(|err| format!("图像格式错误：{err}"))?;
 
-        let view = ImageView::new(
-            &rgb,
-            bitmap.width as usize,
-            bitmap.height as usize,
-            0,
-            PixelFormat::Rgb24,
-        )
-        .map_err(|err| format!("图像格式错误：{err}"))?;
+            let output = request
+                .run(view, RunOptions::default())
+                .map_err(|err| format!("识别失败：{err}"))?;
 
-        let output = request
-            .run(view, RunOptions::default())
-            .map_err(|err| format!("识别失败：{err}"))?;
+            // 引擎给的是「一行文字 + 四角坐标」；表格靠这些框子还原
+            let mut boxes = Vec::with_capacity(output.len());
+            for line in output.iter() {
+                let points = line.detection.points;
+                let left = points.iter().map(|point| point[0]).fold(f32::INFINITY, f32::min);
+                let top = points.iter().map(|point| point[1]).fold(f32::INFINITY, f32::min);
+                let right = points.iter().map(|point| point[0]).fold(f32::NEG_INFINITY, f32::max);
+                let bottom = points.iter().map(|point| point[1]).fold(f32::NEG_INFINITY, f32::max);
+                boxes.push(netspeed_core::table::LineBox {
+                    text: line.text.to_string(),
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+            let table = netspeed_core::table::detect(&boxes);
 
-        // 引擎给的是「一行文字 + 四角坐标」；表格靠这些框子还原
-        let mut boxes = Vec::with_capacity(output.len());
-        for line in output.iter() {
-            let points = line.detection.points;
-            let left = points.iter().map(|point| point[0]).fold(f32::INFINITY, f32::min);
-            let top = points.iter().map(|point| point[1]).fold(f32::INFINITY, f32::min);
-            let right = points.iter().map(|point| point[0]).fold(f32::NEG_INFINITY, f32::max);
-            let bottom = points.iter().map(|point| point[1]).fold(f32::NEG_INFINITY, f32::max);
-            boxes.push(netspeed_core::table::LineBox {
-                text: line.text.to_string(),
-                left,
-                top,
-                right,
-                bottom,
-            });
-        }
-        let table = netspeed_core::table::detect(&boxes);
-
-        Ok((normalize_newlines(output.text), table))
+            Ok((normalize_newlines(output.text), table))
+        })
     })();
 
     match result {
@@ -158,6 +230,10 @@ pub fn recognize_async(owner: HWND, bitmap: Bitmap) {
     let handle = owner as usize;
     std::thread::spawn(move || {
         let outcome = recognize(&bitmap);
+        // 整屏/整窗的大图先还掉，再把工作集交回去：取字是典型的一次性重型操作，
+        // 用完就该让出物理内存，别等系统来挤
+        drop(bitmap);
+        crate::trim_working_set();
         let payload = Box::into_raw(Box::new(outcome));
         unsafe {
             let _ok = PostMessageW(handle as HWND, crate::WM_APP_OCR_READY, payload as usize, 0);
@@ -324,6 +400,12 @@ mod tests {
         let table = outcome.table.expect("这张图应该被当成表格");
         assert_eq!(table.cols(), 3, "列数不对：{}", table.tsv());
         assert_eq!(table.rows(), 3, "行数不对：{}", table.tsv());
+
+        // 第二次走的是复用的会话（不再加载模型），结果必须和第一次一致
+        let again = recognize(&bitmap);
+        assert!(again.error.is_none(), "复用会话后识别失败：{:?}", again.error);
+        assert_eq!(again.text, outcome.text, "复用会话后结果要一样");
+        assert_eq!(again.table.map(|table| table.tsv()), Some(table.tsv()));
         eprintln!("{}", table.tsv());
     }
 

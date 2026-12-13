@@ -3,11 +3,14 @@
 //! 这一层不依赖任何 UI，便于单独测试与复用（将来 CLI / 其它前端都能用）。
 
 pub mod ai;
+pub mod clip;
 pub mod format;
 pub mod history;
 pub mod memory;
 pub mod net;
 pub mod netproc;
+pub mod paths;
+pub mod secret;
 pub mod settings;
 pub mod stats;
 pub mod stats_capture;

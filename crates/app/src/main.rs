@@ -5,6 +5,8 @@
 #![windows_subsystem = "windows"]
 
 mod aa;
+mod clip_ui;
+mod diag;
 mod dialog;
 mod dxgi;
 mod gifrec;
@@ -15,6 +17,7 @@ mod autostart;
 mod menu;
 mod ocr;
 mod ocr_ui;
+mod presenter;
 mod translate;
 mod panel;
 mod settings_ui;
@@ -38,8 +41,13 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_WRITE, REG_SZ,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
+    SetProcessWorkingSetSize, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -76,6 +84,9 @@ const WM_APP_DPI_TEST: u32 = WM_APP + 8;
 /// 冒烟测试用：把面板自己压到任务栏下面，复现「面板被任务栏盖住」。
 /// 外部进程调 SetWindowPos 压不动（系统不让改别人 owner 窗口的 z 序），只能自己压。
 const WM_APP_COVER_TEST: u32 = WM_APP + 14;
+/// 双击 Ctrl：开 / 关演示放大（检测线程投过来的）
+pub(crate) const WM_APP_PRESENTER_TOGGLE: u32 = WM_APP + 15;
+pub(crate) const WM_APP_PRESENTER_CLOSE: u32 = WM_APP + 16;
 
 /// windows-sys 0.59 没导出 WM_MOUSELEAVE，自己补一个
 /// （不能省：漏了会变成变量绑定模式，把后面的消息分支全吃掉）
@@ -87,6 +98,10 @@ const WM_THEMECHANGED: u32 = 0x031A;
 const HOTKEY_SHOT: i32 = 1;
 const HOTKEY_OCR: i32 = 2;
 const HOTKEY_GIF: i32 = 3;
+/// 剪贴板历史（Alt+V）
+const HOTKEY_CLIP: i32 = 4;
+/// 重复上次截图区域（Shift+F1）
+const HOTKEY_SHOT_REPEAT: i32 = 5;
 const TRAY_ID: u32 = 1;
 
 thread_local! {
@@ -154,6 +169,10 @@ const ID_PANEL_SNAP: usize = 1201;
 const ID_SHOT: usize = 1302;
 const ID_OCR: usize = 1303;
 const ID_GIF: usize = 1304;
+/// 用自带看图器打开一张图
+const ID_VIEWER: usize = 1308;
+/// 导出诊断信息（本地脱敏）
+const ID_DIAG: usize = 1307;
 const ID_QUIT: usize = 1099;
 
 fn main() {
@@ -428,6 +447,17 @@ fn main() {
         // 全局热键按设置注册（截图 / 取字都有开关，关掉的不占组合键）
         shot::set_ocr_enabled(settings.ocr_enabled);
         shot::set_translate_enabled(settings.translate_enabled);
+        // 演示放大：开着才起「双击 Ctrl」的检测线程；倍率读设置
+        presenter::set_enabled(hwnd, settings.presenter_zoom);
+        presenter::set_zoom(settings.presenter_zoom_level as u32);
+        // 剪贴板历史：开着才挂监听（默认关，关着不碰剪贴板、不建库）
+        clip_ui::set_enabled(hwnd, settings.clipboard_enabled);
+        // 演示放大：开着才起「双击 Ctrl」的检测线程
+        presenter::set_enabled(hwnd, settings.presenter_zoom);
+        // 看图器的右键菜单跟着设置走：程序换了目录，菜单里的路径也要更新
+        if settings.viewer_enabled {
+            install_viewer_menu();
+        }
         register_hotkeys(hwnd);
 
         // 调试/快捷入口：netspeed.exe --settings 直接打开设置窗口
@@ -451,15 +481,53 @@ pub fn debug_log(message: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("netspeed-rs.log");
 
-    // 日志只在诊断时用，长时间跑也别长到几十 MB：超过 1 MB 就从空的重新开始
+    // 日志只在诊断时用，长时间跑也别长到几十 MB：超过 1 MB 就滚一份。
+    // 以前是直接删掉重建，出问题时上一段现场正好没了——现在留一代 netspeed-rs.log.1
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > 1_000_000 {
-            let _ = std::fs::remove_file(&path);
+            let rotated = std::env::temp_dir().join("netspeed-rs.log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&path, &rotated);
         }
     }
 
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{message}");
+    }
+}
+
+/// 冷路径归还物理内存：把本进程里已经不再访问的页面交还给系统。
+///
+/// 只该在「重型操作收尾」时调用：截图编辑窗关闭、录屏封装完成、OCR 识别结束。
+/// **绝不能放进渲染循环、钩子回调、Timer 或动画帧里** —— 热路径上修剪会把马上要用的
+/// 页面换出去，再访问就是页错误，表现就是掉帧、掉手感。
+pub fn trim_working_set() {
+    // 连着收尾好几次（连拍几张图 / 连着识别）没必要反复修剪，1 秒内只做一次
+    static LAST_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_TRIM_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < 1_000 {
+        return;
+    }
+    if LAST_TRIM_MS
+        .compare_exchange(
+            last,
+            now,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    // (SIZE_T)-1 / (SIZE_T)-1 是「让内存管理器自己看着收」，等价于 EmptyWorkingSet：
+    // 未修改的页面进备用列表，进程的物理占用立刻降下来，下次访问再换回来
+    unsafe {
+        let _ok = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
@@ -1023,46 +1091,56 @@ const REMOTE_CLIENTS: [&str; 11] = [
     "moonlight",
 ];
 
+#[cfg(test)]
 fn is_remote_client_exe(path: &str) -> bool {
-    let name = path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
-    REMOTE_CLIENTS.contains(&name)
+    REMOTE_CLIENTS.contains(&exe_stem(path).as_str())
 }
 
-/// 当前前台窗口是不是远程控制软件（UU 远程 / ToDesk / 向日葵…）。
-fn foreground_is_remote_client() -> bool {
+/// 前台窗口所属进程的 exe 名（小写、不含 `.exe`）。取不到返回 None。
+///
+/// 远控识别和剪贴板「跳过密码管理器」都用它——判断依据只有进程名，
+/// 不碰窗口标题、不读任何内容。
+pub(crate) fn foreground_exe_stem() -> Option<String> {
+    foreground_exe_path().map(|path| exe_stem(&path))
+}
+
+/// 前台窗口所属进程的完整 exe 路径（剪贴板要拿它取图标）
+pub(crate) fn foreground_exe_path() -> Option<String> {
     unsafe {
         let foreground = GetForegroundWindow();
         if foreground.is_null() {
-            return false;
+            return None;
         }
-
         let mut pid = 0_u32;
         GetWindowThreadProcessId(foreground, &mut pid);
         if pid == 0 {
-            return false;
+            return None;
         }
-
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            return None;
         }
-
         let mut buffer = [0u16; 1024];
         let mut size = buffer.len() as u32;
         let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
         CloseHandle(handle);
         if ok == 0 {
-            return false;
+            return None;
         }
-
-        let path = String::from_utf16_lossy(&buffer[..size as usize]);
-        is_remote_client_exe(&path)
+        Some(String::from_utf16_lossy(&buffer[..size as usize]))
     }
+}
+
+fn exe_stem(path: &str) -> String {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// 当前前台窗口是不是远程控制软件（UU 远程 / ToDesk / 向日葵…）。
+fn foreground_is_remote_client() -> bool {
+    foreground_exe_stem()
+        .map(|name| REMOTE_CLIENTS.contains(&name.as_str()))
+        .unwrap_or(false)
 }
 
 /// 前台是不是一块屏上的真全屏窗口（游戏/视频）。
@@ -1592,6 +1670,19 @@ unsafe extern "system" fn wnd_proc(
             shot::begin(hwnd);
             0
         }
+        // 剪贴板变化：收一条进历史（功能关着时下面自己会直接返回）
+        0x031D => {
+            clip_ui::on_clipboard_update();
+            0
+        }
+        WM_APP_PRESENTER_TOGGLE => {
+            presenter::toggle();
+            0
+        }
+        WM_APP_PRESENTER_CLOSE => {
+            presenter::close();
+            0
+        }
         WM_HOTKEY => {
             let settings = panel_mut(hwnd)
                 .map(|panel| panel.settings.clone())
@@ -1601,6 +1692,9 @@ unsafe extern "system" fn wnd_proc(
             let controller = foreground_is_remote_client();
             match wparam as i32 {
                 HOTKEY_SHOT if settings.shot_enabled && !controller => shot::request(hwnd),
+                HOTKEY_SHOT_REPEAT if settings.shot_enabled && !controller => {
+                    shot::request_repeat(hwnd)
+                }
                 HOTKEY_OCR if settings.ocr_enabled && !controller => shot::request_ocr(hwnd),
                 HOTKEY_GIF if settings.gif_enabled && !controller => {
                     // 录着就停，没录就开始选区
@@ -1612,8 +1706,12 @@ unsafe extern "system" fn wnd_proc(
                             settings.gif_fps.max(0) as u32,
                             settings.gif_quality as u32,
                             settings.gif_seconds as u32,
+                            settings.record_auto_zoom,
                         );
                     }
+                }
+                HOTKEY_CLIP if settings.clipboard_enabled && !controller => {
+                    clip_ui::toggle(hwnd);
                 }
                 _ => {}
             }
@@ -1784,6 +1882,8 @@ fn show_menu(hwnd: HWND) {
     rows.push(menu::Entry::separator());
     rows.push(menu::Entry::separator());
     rows.push(menu::Entry::item(ID_SETTINGS, "设置…"));
+    rows.push(menu::Entry::item(ID_VIEWER, "用 NetSpeed 看图…"));
+    rows.push(menu::Entry::item(ID_DIAG, "导出诊断信息…"));
     rows.push(menu::Entry::separator());
     if panel.settings.shot_enabled {
         rows.push(menu::Entry::hotkey(ID_SHOT, "截图…", panel.settings.shot_hotkey.clone()));
@@ -1840,6 +1940,12 @@ fn handle_command(hwnd: HWND, command: usize) {
             ID_SHOT => {
                 shot::request(hwnd);
             }
+            ID_DIAG => {
+                diag::export(hwnd, Some(&panel));
+            }
+            ID_VIEWER => {
+                open_viewer_dialog(hwnd);
+            }
             ID_OCR => {
                 shot::request_ocr(hwnd);
             }
@@ -1850,7 +1956,8 @@ fn handle_command(hwnd: HWND, command: usize) {
                     let fps = panel.settings.gif_fps.max(0) as u32;
                     let quality = panel.settings.gif_quality as u32;
                     let seconds = panel.settings.gif_seconds as u32;
-                    shot::request_gif(hwnd, fps, quality, seconds);
+                    let auto_zoom = panel.settings.record_auto_zoom;
+                    shot::request_gif(hwnd, fps, quality, seconds, auto_zoom);
                 }
             }
             ID_PANEL_SNAP => {
@@ -2009,23 +2116,57 @@ fn register_hotkeys(hwnd: HWND) {
         UnregisterHotKey(hwnd, HOTKEY_SHOT);
         UnregisterHotKey(hwnd, HOTKEY_OCR);
         UnregisterHotKey(hwnd, HOTKEY_GIF);
+        UnregisterHotKey(hwnd, HOTKEY_CLIP);
+        UnregisterHotKey(hwnd, HOTKEY_SHOT_REPEAT);
+        *HOTKEY_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        if settings.clipboard_enabled {
+            // 剪贴板历史固定 Alt+V（和 Windows 自带的 Win+V 错开）
+            if let Some((mods, vk)) = parse_hotkey("Alt+V") {
+                note_hotkey(hwnd, HOTKEY_CLIP, mods, vk, "剪贴板历史");
+            }
+        }
 
         if settings.shot_enabled {
             if let Some((mods, vk)) = parse_hotkey(&settings.shot_hotkey) {
-                RegisterHotKey(hwnd, HOTKEY_SHOT, mods, vk);
+                note_hotkey(hwnd, HOTKEY_SHOT, mods, vk, "截图");
+            }
+            // 重复上次区域固定 Shift+F1（不占设置里那颗可编辑的键）
+            if let Some((mods, vk)) = parse_hotkey("Shift+F1") {
+                note_hotkey(hwnd, HOTKEY_SHOT_REPEAT, mods, vk, "重复上次截图区域");
             }
         }
         if settings.ocr_enabled {
             if let Some((mods, vk)) = parse_hotkey(&settings.ocr_hotkey) {
-                RegisterHotKey(hwnd, HOTKEY_OCR, mods, vk);
+                note_hotkey(hwnd, HOTKEY_OCR, mods, vk, "取字");
             }
         }
         if settings.gif_enabled {
             if let Some((mods, vk)) = parse_hotkey(&settings.gif_hotkey) {
-                RegisterHotKey(hwnd, HOTKEY_GIF, mods, vk);
+                note_hotkey(hwnd, HOTKEY_GIF, mods, vk, "录制");
             }
         }
     }
+}
+
+/// 最近一次注册快捷键失败的原因（设置里改完键位后用来提示用户）
+static HOTKEY_CONFLICT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn note_hotkey(hwnd: HWND, id: i32, mods: u32, vk: u32, label: &str) {
+    unsafe {
+        if RegisterHotKey(hwnd, id, mods, vk) == 0 {
+            let text = format!("「{label}」的快捷键已被其它程序占用");
+            debug_log(&format!("hotkey: {text}"));
+            *HOTKEY_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        }
+    }
+}
+
+fn hotkey_conflict() -> Option<String> {
+    HOTKEY_CONFLICT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// 设置里打开/关闭截图：菜单项和全局热键一起跟着开关。
@@ -2058,6 +2199,14 @@ pub(crate) fn apply_hotkey(parent: HWND, ocr: bool, hotkey: &str) {
         panel.settings.save();
     }
     register_hotkeys(parent);
+    // 键位被别的程序占着时当场告诉用户，别让他对着「按了没反应」猜
+    if let Some(conflict) = hotkey_conflict() {
+        crate::dialog::info(
+            parent,
+            "快捷键",
+            &format!("{conflict}。\n请换一个组合键，或先关掉占用它的程序。"),
+        );
+    }
 }
 
 /// 设置里开关 GIF 录制：菜单项和热键一起跟着开关。
@@ -2067,6 +2216,213 @@ pub(crate) fn apply_gif_enabled(parent: HWND, enabled: bool) {
         panel.settings.save();
     }
     register_hotkeys(parent);
+}
+
+/// 设置里开关「剪贴板历史」：挂/摘剪贴板监听、注册/注销 Alt+V。
+pub(crate) fn apply_clipboard_enabled(parent: HWND, enabled: bool) {
+    if let Some(panel) = panel_mut(parent) {
+        panel.settings.clipboard_enabled = enabled;
+        panel.settings.save();
+    }
+    clip_ui::set_enabled(parent, enabled);
+    register_hotkeys(parent);
+}
+
+/// 设置里改「演示放大」的倍率：立即生效（下次双击 Ctrl 就用新倍率）
+pub(crate) fn apply_presenter_zoom_level(parent: HWND, level: i32) {
+    let level = netspeed_core::settings::normalize_presenter_zoom(level);
+    if let Some(panel) = panel_mut(parent) {
+        panel.settings.presenter_zoom_level = level;
+        panel.settings.save();
+    }
+    presenter::set_zoom(level as u32);
+}
+
+/// 设置里开关「图片查看器」：给图片挂/摘右键菜单（只写 HKCU，不动系统关联）。
+pub(crate) fn apply_viewer_enabled(parent: HWND, enabled: bool) {
+    if let Some(panel) = panel_mut(parent) {
+        panel.settings.viewer_enabled = enabled;
+        panel.settings.save();
+    }
+    unsafe {
+        if enabled {
+            install_viewer_menu();
+            if !viewer_available() {
+                crate::dialog::info(
+                    parent,
+                    "图片查看器",
+                    "找不到 netspeed-view.exe。\n请把它和 netspeed.exe 放在同一个文件夹里（发布包里就有）。",
+                );
+            } else {
+                // 入口在资源管理器右键菜单里，不说明白用户根本找不到
+                crate::dialog::info(
+                    parent,
+                    "图片查看器",
+                    "已启用。用法：\n\
+                     · 资源管理器里右键图片 →「用 NetSpeed 看图」\n\
+                       （Windows 11 要先点「显示更多选项」）\n\
+                     · 或者用面板右键菜单里的「用 NetSpeed 看图…」挑一张\n\n\
+                     也可以在命令行直接跑：netspeed-view.exe 图片路径",
+                );
+            }
+        } else {
+            remove_viewer_menu();
+        }
+    }
+}
+
+/// 面板菜单 / 设置里的唯一入口：挑一张图，用 netspeed-view.exe 打开
+pub(crate) fn open_viewer_dialog(parent: HWND) {
+    let Some(viewer) = viewer_exe() else {
+        return;
+    };
+    if !viewer.is_file() {
+        crate::dialog::info(
+            parent,
+            "图片查看器",
+            "找不到 netspeed-view.exe。\n请把它和 netspeed.exe 放在同一个文件夹里（发布包里就有）。",
+        );
+        return;
+    }
+    let Some(path) = pick_image_file(parent) else {
+        return;
+    };
+    match std::process::Command::new(&viewer).arg(&path).spawn() {
+        Ok(_) => {}
+        Err(error) => crate::dialog::info(
+            parent,
+            "图片查看器",
+            &format!("启动失败：{error}"),
+        ),
+    }
+}
+
+/// 「打开图片」对话框：只列能看的格式，别让用户选到 mp4 再报错
+fn pick_image_file(parent: HWND) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut name = vec![0u16; 512];
+    let mut filter: Vec<u16> = "图片\0*.png;*.jpg;*.jpeg;*.jfif;*.bmp\0\
+                               所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut title = wide("用 NetSpeed 看图");
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = parent;
+    dialog.lpstrFilter = filter.as_mut_ptr();
+    dialog.lpstrFile = name.as_mut_ptr();
+    dialog.nMaxFile = name.len() as u32;
+    dialog.lpstrTitle = title.as_mut_ptr();
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    let length = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &name[..length],
+    )))
+}
+
+/// `HKCU\Software\Classes\SystemFileAssociations\image\shell\NetSpeedView`
+const VIEWER_MENU_KEY: &str = "Software\\Classes\\SystemFileAssociations\\image\\shell\\NetSpeedView";
+
+/// 看图器 exe 的路径：优先 exe 同级（便携包），其次主程序所在目录
+fn viewer_exe() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("netspeed-view.exe"))
+}
+
+/// 右键菜单只有在看图器真的存在时才有意义：删了 exe 还挂着菜单，点了只会报错
+fn viewer_available() -> bool {
+    viewer_exe().map(|path| path.is_file()).unwrap_or(false)
+}
+
+unsafe fn reg_set_string(key: HKEY, name: &str, value: &str) -> bool {
+    let name_wide = wide(name);
+    let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_pointer = if name.is_empty() {
+        std::ptr::null()
+    } else {
+        name_wide.as_ptr()
+    };
+    RegSetValueExW(
+        key,
+        name_pointer,
+        0,
+        REG_SZ,
+        data.as_ptr() as *const u8,
+        (data.len() * 2) as u32,
+    ) == 0
+}
+
+unsafe fn reg_open(path: &str) -> Option<HKEY> {
+    let path_wide = wide(path);
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        path_wide.as_ptr(),
+        0,
+        std::ptr::null(),
+        0,
+        KEY_WRITE,
+        std::ptr::null(),
+        &mut key,
+        std::ptr::null_mut(),
+    );
+    if status == 0 {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// 只加「右键 → 用 NetSpeed 看图」，不抢默认打开方式
+unsafe fn install_viewer_menu() {
+    let Some(viewer) = viewer_exe() else {
+        return;
+    };
+    if !viewer.is_file() {
+        debug_log(&format!(
+            "viewer: 找不到 {}，跳过右键菜单注册",
+            viewer.display()
+        ));
+        return;
+    }
+    let exe = viewer.to_string_lossy().to_string();
+    if let Some(key) = reg_open(VIEWER_MENU_KEY) {
+        reg_set_string(key, "", "用 NetSpeed 看图");
+        reg_set_string(key, "Icon", &exe);
+        RegCloseKey(key);
+    }
+    let command_key = format!("{VIEWER_MENU_KEY}\\command");
+    if let Some(key) = reg_open(&command_key) {
+        reg_set_string(key, "", &format!("\"{exe}\" \"%1\""));
+        RegCloseKey(key);
+    }
+}
+
+unsafe fn remove_viewer_menu() {
+    let key_wide = wide(VIEWER_MENU_KEY);
+    RegDeleteTreeW(HKEY_CURRENT_USER, key_wide.as_ptr());
+}
+
+/// 设置里开关「录屏自动运镜」：下一次录制生效（只存设置，录制时读）。
+pub(crate) fn apply_record_auto_zoom(parent: HWND, enabled: bool) {
+    if let Some(panel) = panel_mut(parent) {
+        panel.settings.record_auto_zoom = enabled;
+        panel.settings.save();
+    }
+}
+
+/// 设置里开关「演示放大」：起/停双击 Ctrl 的检测线程。
+pub(crate) fn apply_presenter_zoom(parent: HWND, enabled: bool) {
+    if let Some(panel) = panel_mut(parent) {
+        panel.settings.presenter_zoom = enabled;
+        panel.settings.save();
+    }
+    presenter::set_enabled(parent, enabled);
 }
 
 /// 设置里改录制帧率（自动 / 30 / 60 / 120）：下一次录制生效。

@@ -119,8 +119,29 @@ static GIF_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 static GIF_QUALITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65);
 /// 录制时长上限（秒）
 static GIF_SECONDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(20);
+/// 录屏是否自动运镜（设置里开）
+static GIF_AUTO_ZOOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 触发一次截图：先把任务栏面板藏起来（别把自己拍进去），稍等一下再抓屏。
+/// Shift+F1：按上次确认的选区再截一张（跳过框选）。还没截过就退回普通截图。
+pub fn request_repeat(panel: HWND) {
+    if ACTIVE.load(Ordering::SeqCst) || crate::gifrec::is_recording() {
+        return;
+    }
+    let (x, y, w, h) = unsafe { GIF_RECT };
+    if w < 8 || h < 8 {
+        request(panel);
+        return;
+    }
+    let Some(bitmap) = capture_rect(x, y, w, h) else {
+        request(panel);
+        return;
+    };
+    unsafe {
+        open_editor(panel, bitmap, GIF_RECT);
+    }
+}
+
 pub fn request(panel: HWND) {
     start(panel, Mode::Edit);
 }
@@ -134,13 +155,14 @@ pub fn request_ocr(panel: HWND) {
 }
 
 /// 框一块区域录成 GIF：复用截图那套遮罩选区，选完直接开录。
-pub fn request_gif(panel: HWND, fps: u32, quality: u32, seconds: u32) {
+pub fn request_gif(panel: HWND, fps: u32, quality: u32, seconds: u32, auto_zoom: bool) {
     if crate::gifrec::is_recording() || ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     GIF_FPS.store(fps, Ordering::Relaxed);
     GIF_QUALITY.store(quality.clamp(1, 100), Ordering::Relaxed);
     GIF_SECONDS.store(seconds.clamp(5, 60), Ordering::Relaxed);
+    GIF_AUTO_ZOOM.store(auto_zoom, Ordering::Relaxed);
     start(panel, Mode::Gif);
 }
 
@@ -182,6 +204,7 @@ unsafe fn deliver(panel: HWND, bitmap: Bitmap) {
             GIF_FPS.load(Ordering::Relaxed),
             GIF_QUALITY.load(Ordering::Relaxed),
             GIF_SECONDS.load(Ordering::Relaxed),
+            GIF_AUTO_ZOOM.load(Ordering::Relaxed),
         ),
         Mode::Edit => open_editor(panel, bitmap, GIF_RECT),
     }
@@ -4309,6 +4332,9 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             finish_capture();
+            // 截图流程到此为止：DIB / 编辑缓冲都释放了，把工作集还给系统。
+            // 这里天然是「冷路径」（窗口已经销毁），不会碰到绘制循环。
+            crate::trim_working_set();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

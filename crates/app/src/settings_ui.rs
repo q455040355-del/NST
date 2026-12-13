@@ -65,6 +65,8 @@ const SW_TRANSLATE: usize = 4;
 const SW_AUTOSTART: usize = 5;
 const SW_STATS: usize = 6;
 const SW_NETPROC: usize = 7;
+/// 页脚第四个开关：图片查看器
+const SW_VIEWER: usize = 8;
 
 static ANIM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 上一帧还没被画完（消息队列里只允许排一帧，排多了会几帧挤在一起跳）
@@ -136,7 +138,16 @@ const TR_BOX_H: f32 = 30.0;
 /// 可滚动内容区：分隔线往下到页脚分割线往上
 const CONTENT_TOP: f32 = 65.0;
 /// 内容总高度（最后一行 + 一点留白）；窗口比这个矮就出现滚动
-const CONTENT_BOTTOM: f32 = 600.0;
+const CONTENT_BOTTOM: f32 = 690.0;
+
+/// 底部「附加功能」一排胶囊：标签定长，开关状态画在胶囊底色上
+const FEATURES: [&str; 3] = ["剪贴板历史", "双击 Ctrl 放大", "录屏自动运镜"];
+const FEATURE_CHIP_TOP: f32 = 626.0;
+const FEATURE_CHIP_H: f32 = 30.0;
+const FEATURE_CHIP_W: f32 = 164.0;
+const FEATURE_GAP: f32 = 8.0;
+/// 「附加功能」小标题的位置
+const FEATURE_TITLE_TOP: f32 = 600.0;
 /// 窗口尺寸（逻辑像素）：和「Token 用量历史」窗一样大，两列铺开，1080p 上不用滚动就能看全
 const WINDOW_W: f32 = 900.0;
 const WINDOW_H: f32 = 760.0;
@@ -166,8 +177,13 @@ enum Hit {
     StatsToggle,
     /// 页脚「进程明细」开关
     NetprocToggle,
-    /// 顶部标签页：0 显示设置 / 1 活动统计
+    /// 页脚「图片查看器」开关
+    ViewerToggle,
+    /// 「双击 Ctrl 放大」的倍率胶囊
+    PresenterZoomLevel,    /// 顶部标签页：0 显示设置 / 1 活动统计
     Tab(usize),
+    /// 底部「附加功能」胶囊（按下标对应 FEATURES）
+    Feature(usize),
     Update,
     /// 「翻译」区块右上角的总开关
     TrToggle,
@@ -439,6 +455,16 @@ struct State {
     /// 活动统计（键鼠 / 历史 / 应用使用）
     stats_enabled: bool,
     shot_enabled: bool,
+    /// 剪贴板历史（底部「附加功能」第一颗胶囊）
+    clipboard_enabled: bool,
+    /// 演示放大（第二颗胶囊）
+    presenter_zoom: bool,
+    /// 演示放大倍率（百分比）
+    presenter_zoom_level: i32,
+    /// 独立图片查看器（页脚开关）
+    viewer_enabled: bool,
+    /// 录屏自动运镜（第五颗胶囊）
+    record_auto_zoom: bool,
     ocr_enabled: bool,
     gif_enabled: bool,
     gif_fps: i32,
@@ -515,7 +541,7 @@ struct State {
     /// 切换方向：+1 往右滑，-1 往左滑
     tab_dir: f32,
     /// 开关滑块位置（0 = 关，1 = 开）；按下标是 SW_* 那一套
-    sw: [f32; 8],
+    sw: [f32; 9],
     /// 翻译区块的「展开度」：0 = 收起，1 = 完全展开
     tr_open: f32,
     /// AI 来源那六格的手风琴展开度
@@ -562,6 +588,10 @@ struct Layout {
     shot_hotkey: RECT,
     ocr_hotkey: RECT,
     gif_hotkey: RECT,
+    /// 底部「附加功能」一排胶囊（下标和 FEATURES 对应）
+    feature_chips: [RECT; FEATURES.len()],
+    /// 「双击 Ctrl 放大」的倍率胶囊（点一下换一档）
+    zoom_pill: RECT,
     /// 页脚左边的「开机自启」整行热区
     auto_start: RECT,
     /// 页脚「检查更新」按钮
@@ -570,6 +600,8 @@ struct Layout {
     stats_toggle: RECT,
     /// 页脚「进程明细」开关（在活动统计右边）
     netproc_toggle: RECT,
+    /// 页脚「图片查看器」开关（在进程明细右边）
+    viewer_toggle: RECT,
     /// 翻译区块：两颗服务商胶囊 + 三个输入框
     tr_chatgpt: RECT,
     tr_deepseek: RECT,
@@ -693,6 +725,32 @@ fn layout(state: &State, client: RECT) -> Layout {
     };
     let (quality_pill, seconds_pill, fps_pill) = (pill(0), pill(1), pill(2));
 
+    // 底部「附加功能」：一排胶囊，从左往右排
+    let mut feature_chips = [RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }; FEATURES.len()];
+    for (index, slot) in feature_chips.iter_mut().enumerate() {
+        let left = pad + index as i32 * (s(FEATURE_CHIP_W, scale) + s(FEATURE_GAP, scale));
+        *slot = RECT {
+            left,
+            top: s(FEATURE_CHIP_TOP, scale),
+            right: left + s(FEATURE_CHIP_W, scale),
+            bottom: s(FEATURE_CHIP_TOP + FEATURE_CHIP_H, scale),
+        };
+    }
+    // 「双击 Ctrl 放大」的倍率胶囊：紧跟在胶囊排后面，点一下换一档
+    let zoom_left = pad
+        + FEATURES.len() as i32 * (s(FEATURE_CHIP_W, scale) + s(FEATURE_GAP, scale));
+    let zoom_pill = RECT {
+        left: zoom_left,
+        top: s(FEATURE_CHIP_TOP, scale),
+        right: zoom_left + s(92.0, scale),
+        bottom: s(FEATURE_CHIP_TOP + FEATURE_CHIP_H, scale),
+    };
+
     Layout {
         close,
         done,
@@ -744,6 +802,8 @@ fn layout(state: &State, client: RECT) -> Layout {
             right: hotkey_right,
             bottom: gif_top + (row_h - hotkey_h) / 2 + hotkey_h,
         },
+        feature_chips,
+        zoom_pill,
         // 页脚左边：标签 + 开关都在这个热区里
         auto_start: RECT {
             left: pad + s(4.0, scale),
@@ -763,6 +823,13 @@ fn layout(state: &State, client: RECT) -> Layout {
             left: auto_right + s(166.0, scale),
             top: done.top,
             right: auto_right + s(166.0, scale) + s(132.0, scale),
+            bottom: done.bottom,
+        },
+        // 页脚第四个开关：图片查看器（放在这里不用挤内容区，也不会多出滚动条）
+        viewer_toggle: RECT {
+            left: auto_right + s(314.0, scale),
+            top: done.top,
+            right: auto_right + s(314.0, scale) + s(132.0, scale),
             bottom: done.bottom,
         },
         // 翻译是表单：标签在控件上方，控件铺满整列（从列左缘起，不再空出标签列）
@@ -1093,7 +1160,12 @@ unsafe fn draw_history_panel(dc: HDC, state: &mut State, client: RECT) -> Option
     let saved = SaveDC(dc);
     IntersectClipRect(dc, 0, header, client.right, client.bottom);
     SetViewportOrgEx(dc, slide, header - top_gap, std::ptr::null_mut());
-    let dirty = embed.paint(dc, width, height, state.scale);
+    // 这一帧刚把底色刷掉时，内嵌页的缓存虽然有效，也必须整张贴回来
+    let dirty = if state.hist_full {
+        embed.paint_full(dc, width, height, state.scale)
+    } else {
+        embed.paint(dc, width, height, state.scale)
+    };
     RestoreDC(dc, saved);
 
     dirty.map(|(l, t, r, b)| RECT {
@@ -2245,6 +2317,98 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
         }
     }
 
+    // ---------------------------------------------------------------- 底部「附加功能」
+    //
+    // 这一排是「点了就生效」的胶囊：亮着 = 开着。以后加功能就往 FEATURES 里加一项，
+    // 布局按数组长度自动排，不用再手动挪坐标。
+    {
+        p.text(
+            "附加功能",
+            state.fonts.small,
+            c.text3,
+            pad,
+            p.s(FEATURE_TITLE_TOP),
+            content_right,
+            p.s(FEATURE_TITLE_TOP + 16.0),
+            DT_LEFT,
+        );
+        for (index, rect) in l.feature_chips.iter().enumerate() {
+            let on = match index {
+                0 => state.clipboard_enabled,
+                1 => state.presenter_zoom,
+                2 => state.record_auto_zoom,
+                _ => false,
+            };            let hovered = state.hover == Some(Hit::Feature(index));
+            let (fill, border, ink) = if on {
+                (c.accent, c.accent, 0x00FF_FFFFu32)
+            } else if hovered {
+                (c.chip, c.accent, c.text)
+            } else {
+                (c.chip, c.border, c.text2)
+            };
+            p.round(
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                p.s(15.0),
+                fill,
+                border,
+            );
+            p.text(
+                FEATURES[index],
+                state.fonts.small,
+                ink,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                DT_CENTER_ALIGN,
+            );
+        }
+        // 「双击 Ctrl 放大」的倍率：点一下 1.5× → 2× → 2.2× → 3× → 4× → 5×
+        {
+            let rect = l.zoom_pill;
+            let hovered = state.hover == Some(Hit::PresenterZoomLevel);
+            let (fill, border, ink) = if hovered {
+                (c.chip, c.accent, c.text)
+            } else {
+                (c.chip, c.border, c.text2)
+            };
+            p.round(
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                p.s(15.0),
+                fill,
+                border,
+            );
+            p.text(
+                &format!("{:.1}×", state.presenter_zoom_level as f32 / 100.0),
+                state.fonts.small,
+                ink,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                DT_CENTER_ALIGN,
+            );
+        }
+        // 胶囊是「点亮即启用」，但看图器的入口在资源管理器右键菜单里：
+        // 不写这一行，用户根本不知道该去哪找（Windows 11 还藏在「显示更多选项」里）
+        p.text(
+            "点亮即启用 · 右边「2.2×」是双击放大的倍率，点一下换一档 · 看图器是页脚的开关",
+            state.fonts.small,
+            c.text3,
+            pad,
+            p.s(FEATURE_TITLE_TOP + 58.0),
+            content_right,
+            p.s(FEATURE_TITLE_TOP + 76.0),
+            DT_LEFT,
+        );
+    }
+
     // 内容区结束：恢复裁剪和原点，页脚固定在底部
     if saved != 0 {
         RestoreDC(dc, saved);
@@ -2424,6 +2588,24 @@ unsafe fn paint_into(hdc: HDC, state: &mut State, client: RECT) {
             DT_LEFT,
         );
         switch(sx, sy, sw_w, sw_h, state.sw[SW_NETPROC]);
+
+        // 图片查看器（页脚第四个开关：右键菜单挂/摘 netspeed-view.exe）
+        let area = l.viewer_toggle;
+        let hovered = state.hover == Some(Hit::ViewerToggle);
+        let sx = area.right - sw_w;
+        let mid = (area.top + area.bottom) / 2;
+        let sy = mid - sw_h / 2;
+        p.text(
+            "看图器",
+            state.fonts.value,
+            if hovered { c.text } else { c.text2 },
+            area.left,
+            area.top,
+            sx - p.s(10.0),
+            area.bottom,
+            DT_LEFT,
+        );
+        switch(sx, sy, sw_w, sw_h, state.sw[SW_VIEWER]);
     }
 
     // 提交（缓冲是常驻的，由 state.back 管，这里不能删）
@@ -2981,6 +3163,11 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
             stats_enabled: settings.stats_enabled,
             netproc_enabled: settings.netproc_enabled,
             shot_enabled: settings.shot_enabled,
+            clipboard_enabled: settings.clipboard_enabled,
+            presenter_zoom: settings.presenter_zoom,
+            presenter_zoom_level: settings.presenter_zoom_level,
+            viewer_enabled: settings.viewer_enabled,
+            record_auto_zoom: settings.record_auto_zoom,
             ocr_enabled: settings.ocr_enabled,
             gif_enabled: settings.gif_enabled,
             gif_fps: settings.gif_fps,
@@ -3047,6 +3234,7 @@ pub fn open_at(parent: HWND, settings: &Settings, tab: usize) {
                 if settings.auto_start { 1.0 } else { 0.0 },
                 if settings.stats_enabled { 1.0 } else { 0.0 },
                 if settings.netproc_enabled { 1.0 } else { 0.0 },
+                if settings.viewer_enabled { 1.0 } else { 0.0 },
             ],
             tr_open: if settings.translate_enabled { 1.0 } else { 0.0 },
             ai_open: if settings.ai_enabled { 1.0 } else { 0.0 },
@@ -3364,6 +3552,9 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     if contains(&l.netproc_toggle, point) {
         return Some(Hit::NetprocToggle);
     }
+    if contains(&l.viewer_toggle, point) {
+        return Some(Hit::ViewerToggle);
+    }
     if contains(&l.auto_start, point) {
         return Some(Hit::AutoStart);
     }
@@ -3412,6 +3603,14 @@ unsafe fn hit_test(state: &State, client: RECT, point: POINT) -> Option<Hit> {
     }
     if contains(&l.gif_fps, point) {
         return Some(Hit::GifFps);
+    }
+    for (index, rect) in l.feature_chips.iter().enumerate() {
+        if contains(rect, point) {
+            return Some(Hit::Feature(index));
+        }
+    }
+    if contains(&l.zoom_pill, point) {
+        return Some(Hit::PresenterZoomLevel);
     }
     if contains(&l.shot_toggle, point) {
         return Some(Hit::ShotToggle);
@@ -3469,6 +3668,11 @@ fn nav_items(state: &State) -> Vec<Hit> {
     items.push(Hit::GifHotkey);
     items.push(Hit::TrToggle);
     items.push(Hit::TrTarget);
+    for index in 0..FEATURES.len() {
+        items.push(Hit::Feature(index));
+    }
+    items.push(Hit::PresenterZoomLevel);
+    items.push(Hit::ViewerToggle);
     items.push(Hit::AutoStart);
     items.push(Hit::Done);
     items
@@ -3491,10 +3695,13 @@ fn focus_rect(state: &State, client: RECT, hit: Hit) -> Option<RECT> {
         Hit::GifSeconds => l.gif_seconds,
         Hit::GifFps => l.gif_fps,
         Hit::GifHotkey => l.gif_hotkey,
+        Hit::Feature(index) => *l.feature_chips.get(index)?,
+        Hit::PresenterZoomLevel => l.zoom_pill,
         Hit::TrToggle => l.tr_toggle,
         Hit::TrTarget => l.tr_target,
         Hit::AutoStart => l.auto_start,
         Hit::StatsToggle => l.stats_toggle,
+        Hit::ViewerToggle => l.viewer_toggle,
         Hit::Done => l.done,
         _ => return None,
     })
@@ -3982,6 +4189,42 @@ fn toggle_ocr(state: &mut State) {
 fn toggle_gif(state: &mut State) {
     state.gif_enabled = !state.gif_enabled;
     crate::apply_gif_enabled(state.parent, state.gif_enabled);
+    start_anim(state.hwnd);
+}
+
+/// 底部「附加功能」胶囊：点一下切换，立刻生效并落盘
+fn toggle_feature(state: &mut State, index: usize) {
+    match index {
+        // 0 = 剪贴板历史
+        0 => {
+            state.clipboard_enabled = !state.clipboard_enabled;
+            crate::apply_clipboard_enabled(state.parent, state.clipboard_enabled);
+        }
+        // 1 = 演示放大
+        1 => {
+            state.presenter_zoom = !state.presenter_zoom;
+            crate::apply_presenter_zoom(state.parent, state.presenter_zoom);
+        }
+        // 2 = 录屏自动运镜
+        2 => {
+            state.record_auto_zoom = !state.record_auto_zoom;
+            crate::apply_record_auto_zoom(state.parent, state.record_auto_zoom);
+        }
+        _ => return,
+    }
+    start_anim(state.hwnd);
+}
+
+/// 演示放大倍率：在 PRESENTER_ZOOMS 里循环
+fn cycle_presenter_zoom(state: &mut State) {
+    let zooms = netspeed_core::settings::PRESENTER_ZOOMS;
+    let next = zooms
+        .iter()
+        .position(|zoom| *zoom == state.presenter_zoom_level)
+        .map(|index| (index + 1) % zooms.len())
+        .unwrap_or(2);
+    state.presenter_zoom_level = zooms[next];
+    crate::apply_presenter_zoom_level(state.parent, zooms[next]);
     start_anim(state.hwnd);
 }
 
@@ -4559,6 +4802,10 @@ unsafe extern "system" fn dialog_proc(
                     toggle_gif(state);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+                Some(Hit::Feature(index)) => {
+                    toggle_feature(state, index);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 Some(Hit::GifFps) => {
                     cycle_gif_fps(state);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -4598,6 +4845,16 @@ unsafe extern "system" fn dialog_proc(
                 }
                 Some(Hit::NetprocToggle) => {
                     toggle_netproc(state);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                Some(Hit::ViewerToggle) => {
+                    state.viewer_enabled = !state.viewer_enabled;
+                    state.sw[SW_VIEWER] = if state.viewer_enabled { 1.0 } else { 0.0 };
+                    crate::apply_viewer_enabled(state.parent, state.viewer_enabled);
+                    start_anim(hwnd);
+                }
+                Some(Hit::PresenterZoomLevel) => {
+                    cycle_presenter_zoom(state);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 None => {}
@@ -5051,6 +5308,7 @@ unsafe extern "system" fn dialog_proc(
                     Hit::ShotHotkey => state.capture = 1,
                     Hit::OcrHotkey => state.capture = 2,
                     Hit::GifToggle => toggle_gif(state),
+                    Hit::Feature(index) => toggle_feature(state, index),
                     Hit::GifFps => cycle_gif_fps(state),
                     Hit::GifQuality => cycle_gif_quality(state),
                     Hit::GifSeconds => cycle_gif_seconds(state),

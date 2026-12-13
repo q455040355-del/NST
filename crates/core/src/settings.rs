@@ -2,14 +2,34 @@
 //!
 //! 和 C# 版共用同一个 `%LOCALAPPDATA%\NetSpeedTaskbar\settings.ini`，
 //! 这样迁移期间两份程序看到的是同一套配置（键名保持一致，写回时只改自己认得的键）。
+//!
+//! 例外是 API Key：它不进 ini，存在同目录 `secrets.dat` 里（DPAPI 加密）。
+//! 老版本 / C# 版写下的明文 Key 照样能读（读进内存后下次保存自动搬进 secrets.dat），
+//! 但新版本写回去的 ini 里只有空值，免得明文密钥被备份、同步盘、诊断包带走。
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::secret;
+
 pub const GAUGE_MEMORY: &str = "mem";
 pub const GAUGE_AI: &str = "ai";
 pub const GAUGE_NONE: &str = "none";
+
+/// 演示放大可选的倍率（百分比）。设置页点胶囊在这个表里循环
+pub const PRESENTER_ZOOMS: [i32; 6] = [150, 200, 220, 300, 400, 500];
+/// 默认 2.2 倍
+pub const DEFAULT_PRESENTER_ZOOM: i32 = 220;
+
+/// 把 ini 里读到的倍率收敛到合法范围（老配置、手改的值都走这里）
+pub fn normalize_presenter_zoom(value: i32) -> i32 {
+    if !(120..=500).contains(&value) {
+        DEFAULT_PRESENTER_ZOOM
+    } else {
+        value
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -58,6 +78,16 @@ pub struct Settings {
     pub gif_seconds: i32,
     /// GIF 录制热键
     pub gif_hotkey: String,
+    /// 剪贴板历史（默认关）：开着才挂剪贴板监听、才建 clipboard.db
+    pub clipboard_enabled: bool,
+    /// 演示放大（默认关）：双击 Ctrl 放大屏幕，Esc 退出
+    pub presenter_zoom: bool,
+    /// 演示放大倍率（百分比，如 220 = 2.2 倍）
+    pub presenter_zoom_level: i32,
+    /// 独立图片查看器（默认关）：开着就给图片挂一个「用 NetSpeed 看图」右键菜单
+    pub viewer_enabled: bool,
+    /// 录屏自动运镜（默认关）：录的时候镜头跟着鼠标平滑推近
+    pub record_auto_zoom: bool,
     /// 编辑窗是否置顶（记住上次的选择）
     pub shot_topmost: bool,
     /// 翻译开关（和 AI 统计一样：关着的时候菜单/工具栏不出现翻译，
@@ -137,6 +167,11 @@ impl Default for Settings {
             gif_quality: 65,
             gif_seconds: 20,
             gif_hotkey: "Ctrl+Shift+G".to_string(),
+            clipboard_enabled: false,
+            presenter_zoom: false,
+            presenter_zoom_level: DEFAULT_PRESENTER_ZOOM,
+            viewer_enabled: false,
+            record_auto_zoom: false,
             shot_topmost: false,
             translate_enabled: false,
             translate_provider: "openai".to_string(),
@@ -156,10 +191,8 @@ impl Settings {
         if let Some(override_path) = std::env::var_os("NST_SETTINGS_PATH") {
             return PathBuf::from(override_path);
         }
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir());
-        base.join("NetSpeedTaskbar").join("settings.ini")
+        // 便携模式（exe 旁边有 data\ 或 portable.txt）优先，见 paths::data_dir
+        crate::paths::data_dir().join("settings.ini")
     }
 
     pub fn load() -> Self {
@@ -235,6 +268,14 @@ impl Settings {
                     settings.gif_seconds = normalize_seconds(value.trim().parse().unwrap_or(20))
                 }
                 "ShotTopmost" => settings.shot_topmost = parse_bool(value),
+                "ClipboardEnabled" => settings.clipboard_enabled = parse_bool(value),
+                "PresenterZoom" => settings.presenter_zoom = parse_bool(value),
+                "PresenterZoomLevel" => {
+                    settings.presenter_zoom_level =
+                        normalize_presenter_zoom(value.trim().parse().unwrap_or(DEFAULT_PRESENTER_ZOOM))
+                }
+                "ViewerEnabled" => settings.viewer_enabled = parse_bool(value),
+                "RecordAutoZoom" => settings.record_auto_zoom = parse_bool(value),
                 "TranslateEnabled" => {
                     saw_translate_enabled = true;
                     settings.translate_enabled = parse_bool(value);
@@ -272,6 +313,11 @@ impl Settings {
                 }
             }
         }
+
+        // Key 现在存在同目录的 `secrets.dat`（DPAPI 加密），ini 里只留空值。
+        // 老版本 / C# 版写下的明文 Key 仍然认：只在 ini 里为空时才用密文那份，
+        // 下一次保存会自动把明文搬进 secrets.dat 并把 ini 里那行清空。
+        apply_secrets(&mut settings, path);
 
         // 老配置没有 TranslateEnabled 这一行：填过 Key 就算「开着」，升级不丢功能。
         // 注意不能用 text.contains("TranslateEnabled=")：写成 "TranslateEnabled = False" 会漏判
@@ -387,16 +433,26 @@ impl Settings {
         out.push_str(&format!("GifQuality={}\n", self.gif_quality));
         out.push_str(&format!("GifSeconds={}\n", self.gif_seconds));
         out.push_str(&format!("GifHotkey={}\n", self.gif_hotkey));
+        out.push_str(&format!("ClipboardEnabled={}\n", self.clipboard_enabled));
+        out.push_str(&format!("PresenterZoom={}\n", self.presenter_zoom));
+        out.push_str(&format!(
+            "PresenterZoomLevel={}\n",
+            normalize_presenter_zoom(self.presenter_zoom_level)
+        ));
+        out.push_str(&format!("ViewerEnabled={}\n", self.viewer_enabled));
+        out.push_str(&format!("RecordAutoZoom={}\n", self.record_auto_zoom));
         out.push_str(&format!("ShotTopmost={}\n", self.shot_topmost));
         out.push_str(&format!("TranslateEnabled={}\n", self.translate_enabled));
         out.push_str(&format!("TranslateProvider={}\n", self.translate_provider));
-        out.push_str(&format!("TranslateKey={}\n", self.translate_key));
+        // Key 不进 ini：明文配置会被备份/同步盘/诊断包带走。真正的内容在
+        // secrets.dat（DPAPI），这里只留一个空行占位，键名保持不变。
+        out.push_str("TranslateKey=\n");
         out.push_str(&format!("TranslateModel={}\n", self.translate_model));
         out.push_str(&format!("TranslateBase={}\n", self.translate_base));
         out.push_str(&format!("TranslateTarget={}\n", self.translate_target));
         for (index, name) in TRANSLATE_PROVIDERS.iter().enumerate() {
             if let Some(profile) = self.translate_profiles.get(index) {
-                out.push_str(&format!("TranslateKey.{name}={}\n", profile.key));
+                out.push_str(&format!("TranslateKey.{name}=\n"));
                 out.push_str(&format!("TranslateModel.{name}={}\n", profile.model));
                 out.push_str(&format!("TranslateBase.{name}={}\n", profile.base));
             }
@@ -441,6 +497,10 @@ impl Settings {
             out.push_str(&format!("{key}={value}\n"));
         }
 
+        // 先把 Key 写进 DPAPI 保护的文件，再写 ini；两个文件都在同一个目录，
+        // 少写一个都不会把已有的 Key 弄丢（ini 里只有空值，丢了也能从 secrets.dat 回来）
+        write_secrets(self, path);
+
         // 先写临时文件再改名：写到一半崩掉/断电时不会留下半个 ini
         // （以前是直接 fs::write，崩一次配置就全丢，面板位置、字号、AI 开关全重置）
         let temp = path.with_extension("ini.tmp");
@@ -464,6 +524,107 @@ impl Settings {
             _ => "speed",
         }
         .to_string();
+    }
+}
+
+// ---------------------------------------------------------------- 凭据（DPAPI）
+
+/// 和 ini 同目录的密文文件。跟着 `settings.ini` 走，测试/探针改了路径也不会写脏真实配置。
+fn secrets_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name("secrets.dat")
+}
+
+/// 一家服务商一把 Key：当前选中的那家以 `translate_key` 为准（设置页直接改的是它），
+/// 其余用各自 profile 里的。`save()` 会先同步一遍，这里再兜一次，
+/// 以防有人直接调 `save_to()`（测试就这么干）。
+fn keys_by_provider(settings: &Settings) -> Vec<(&'static str, String)> {
+    let current = Settings::translate_provider_index(&settings.translate_provider);
+    TRANSLATE_PROVIDERS
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let key = if index == current && !settings.translate_key.trim().is_empty() {
+                settings.translate_key.clone()
+            } else {
+                settings.translate_profiles[index].key.clone()
+            };
+            (*name, key)
+        })
+        .collect()
+}
+
+/// 有 Key 才写文件；一把都没有就把文件删掉，别留一堆解不开的密文残渣。
+///
+/// 注意两种「空」要分清：用户把 Key 清空（该删文件）vs DPAPI 加密失败（**不能删**，
+/// 删了就等于把还能用的旧 Key 一起毁了）。
+fn write_secrets(settings: &Settings, settings_path: &Path) {
+    let target = secrets_path(settings_path);
+    let mut body = String::new();
+    let mut wanted = 0usize;
+    let mut written = 0usize;
+    for (name, key) in keys_by_provider(settings) {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        wanted += 1;
+        if let Some(encrypted) = secret::protect(key) {
+            body.push_str(&format!("{name}={encrypted}\n"));
+            written += 1;
+        }
+    }
+    if wanted == 0 {
+        // 用户主动清空了所有 Key：文件留着也没用
+        let _ = fs::remove_file(&target);
+        return;
+    }
+    if written < wanted {
+        // 加密没成功（DPAPI 不可用等）：保留旧文件，别把还能解开的凭据弄丢
+        return;
+    }
+
+    let content = format!(
+        "# NetSpeedTaskbar 本地凭据：DPAPI 加密，换 Windows 用户或换机器都解不开；删掉即等于清空\n{body}"
+    );
+    let temp = target.with_extension("dat.tmp");
+    if fs::write(&temp, &content).is_ok() && fs::rename(&temp, &target).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&temp);
+    let _ = fs::write(&target, content);
+}
+
+/// 把 secrets.dat 里的 Key 填回内存配置：ini 里已经有明文值就以 ini 为准
+/// （老版本 / C# 版刚改过），否则用解出来的那一份。
+fn apply_secrets(settings: &mut Settings, settings_path: &Path) {
+    let Ok(text) = fs::read_to_string(secrets_path(settings_path)) else {
+        return;
+    };
+    let current = Settings::translate_provider_index(&settings.translate_provider);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(slot) = Settings::translate_provider_slot(name.trim()) else {
+            continue;
+        };
+        // 换了用户 / 换了机器解不开是正常情况：当没配，绝不把密文当 Key 发出去
+        let Some(plain) = secret::unprotect(value.trim()) else {
+            continue;
+        };
+        if slot >= settings.translate_profiles.len() {
+            continue;
+        }
+        if settings.translate_profiles[slot].key.trim().is_empty() {
+            settings.translate_profiles[slot].key = plain.clone();
+        }
+        if current == slot && settings.translate_key.trim().is_empty() {
+            settings.translate_key = plain;
+        }
     }
 }
 
@@ -763,6 +924,7 @@ mod roundtrip_tests {
         settings.gif_quality = 80;
         settings.gif_seconds = 10;
         settings.gif_hotkey = "Ctrl+Alt+E".to_string();
+        settings.presenter_zoom_level = 300;
         settings.shot_topmost = true;
         settings.translate_provider = "deepseek".to_string();
         settings.translate_key = "sk-test-123".to_string();
@@ -814,6 +976,10 @@ mod roundtrip_tests {
         assert_eq!(loaded.gif_quality, original.gif_quality, "gif_quality");
         assert_eq!(loaded.gif_seconds, original.gif_seconds, "gif_seconds");
         assert_eq!(loaded.gif_hotkey, original.gif_hotkey, "gif_hotkey");
+        assert_eq!(
+            loaded.presenter_zoom_level, original.presenter_zoom_level,
+            "presenter_zoom_level"
+        );
         assert_eq!(loaded.shot_topmost, original.shot_topmost, "shot_topmost");
         assert_eq!(loaded.translate_provider, original.translate_provider, "translate_provider");
         assert_eq!(loaded.translate_key, original.translate_key, "translate_key");
@@ -825,7 +991,7 @@ mod roundtrip_tests {
     fn unknown_keys_are_kept_for_the_next_version() {
         // 别的版本写进去、当前程序不认识的键要原样留着，不能被覆盖丢掉
         let path = temp_path("extra");
-        let mut settings = Settings::default();
+        let settings = Settings::default();
         settings.save_to(&path);
 
         let mut text = fs::read_to_string(&path).unwrap();
@@ -871,5 +1037,53 @@ mod roundtrip_tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
         assert_eq!(loaded.panel_width, Settings::default().panel_width, "坏值回默认");
         assert_eq!(loaded.panel_x, 77, "其它字段不受影响");
+    }
+
+    #[test]
+    fn api_keys_never_land_in_the_ini() {
+        // API Key 是能直接花钱的东西：ini 是明文配置，会被备份/同步/诊断包带走
+        let path = temp_path("secrets");
+        let mut settings = Settings::default();
+        settings.translate_provider = "chatgpt".to_string();
+        settings.translate_key = "sk-must-not-be-plain".to_string();
+        settings.save_to(&path);
+
+        let ini = fs::read_to_string(&path).unwrap();
+        assert!(!ini.contains("sk-must-not-be-plain"), "ini 里不能出现明文 Key");
+        assert!(ini.contains("TranslateKey=\n"), "ini 里留空行占位，键名不变");
+
+        let secrets = fs::read_to_string(path.with_file_name("secrets.dat")).unwrap();
+        assert!(secrets.contains("ChatGPT="), "Key 要按服务商存进 secrets.dat");
+        assert!(!secrets.contains("sk-must-not-be-plain"), "落盘必须是密文");
+
+        let loaded = Settings::load_from(&path);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(loaded.translate_key, "sk-must-not-be-plain", "读回来还是原文");
+    }
+
+    #[test]
+    fn legacy_plaintext_key_still_loads_then_migrates() {
+        // 老版本（和 C# 版）把 Key 明文写在 ini 里：要能读，并且下次保存自动搬走
+        let path = temp_path("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "TranslateProvider=deepseek\nTranslateKey=sk-old-plain\n",
+        )
+        .unwrap();
+
+        let mut loaded = Settings::load_from(&path);
+        assert_eq!(loaded.translate_key, "sk-old-plain", "老配置的明文 Key 要能读");
+        assert!(loaded.translate_enabled, "没有 TranslateEnabled 但填了 Key，算开着");
+
+        loaded.panel_width = 222;
+        loaded.save_to(&path);
+
+        let ini = fs::read_to_string(&path).unwrap();
+        assert!(!ini.contains("sk-old-plain"), "保存一次就该把明文搬走");
+        let reloaded = Settings::load_from(&path);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(reloaded.translate_key, "sk-old-plain", "搬走后照样能读");
+        assert_eq!(reloaded.panel_width, 222);
     }
 }

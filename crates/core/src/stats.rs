@@ -1188,12 +1188,9 @@ impl Store {
     }
 }
 
-/// 默认库路径：`%LOCALAPPDATA%\NetSpeedTaskbar\stats.db`
+/// 默认库路径：`%LOCALAPPDATA%\NetSpeedTaskbar\stats.db`（便携模式在 `data\` 下）
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("NetSpeedTaskbar").join("stats.db")
+    crate::paths::data_dir().join("stats.db")
 }
 
 /// 给应用使用统计用：把「某个 exe 在这一分钟待了多久」按 exe 归并
