@@ -94,6 +94,86 @@ pub(super) fn shape_at(editor: &Editor, at: (i32, i32)) -> Option<usize> {
     None
 }
 
+/// 已有标注整体平移。点按 / 拖动都走图片坐标，缩放和导出不受影响。
+pub(super) fn translate_shape(shape: &Shape, dx: i32, dy: i32) -> Shape {
+    let shift = |point: (i32, i32)| (point.0 + dx, point.1 + dy);
+    match shape {
+        Shape::Arrow { a, b, stroke } => Shape::Arrow {
+            a: shift(*a),
+            b: shift(*b),
+            stroke: *stroke,
+        },
+        Shape::Rect { a, b, stroke } => Shape::Rect {
+            a: shift(*a),
+            b: shift(*b),
+            stroke: *stroke,
+        },
+        Shape::Square { a, b, stroke } => Shape::Square {
+            a: shift(*a),
+            b: shift(*b),
+            stroke: *stroke,
+        },
+        Shape::Ellipse { a, b, stroke } => Shape::Ellipse {
+            a: shift(*a),
+            b: shift(*b),
+            stroke: *stroke,
+        },
+        Shape::Line { a, b, stroke } => Shape::Line {
+            a: shift(*a),
+            b: shift(*b),
+            stroke: *stroke,
+        },
+        Shape::Marker { points, stroke } => Shape::Marker {
+            points: points.iter().map(|point| shift(*point)).collect(),
+            stroke: *stroke,
+        },
+        Shape::Spotlight { a, b } => Shape::Spotlight {
+            a: shift(*a),
+            b: shift(*b),
+        },
+        Shape::Numbered { at, n } => Shape::Numbered {
+            at: shift(*at),
+            n: *n,
+        },
+        Shape::Pen { points, stroke } => Shape::Pen {
+            points: points.iter().map(|point| shift(*point)).collect(),
+            stroke: *stroke,
+        },
+        Shape::Text { at, text } => Shape::Text {
+            at: shift(*at),
+            text: text.clone(),
+        },
+        Shape::Mosaic { a, b, stroke } => Shape::Mosaic {
+            a: shift(*a),
+            b: shift(*b),
+            stroke: *stroke,
+        },
+    }
+}
+
+/// 移动已有标注时夹住位移：标注留在图片范围内；本来就在图外的也允许往回拖。
+/// 比图还宽的标注没法完全夹住，就让它自由移动，避免原地卡死。
+pub(super) fn clamp_shape_delta(
+    shape: &Shape,
+    dx: i32,
+    dy: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let (left, top, right, bottom) = shape_bounds(shape);
+    let axis = |delta: i32, low: i32, high: i32, limit: i32| -> i32 {
+        if high - low > limit {
+            delta
+        } else {
+            delta.clamp((-low).min(0), (limit - high).max(0))
+        }
+    };
+    (
+        axis(dx, left, right, width),
+        axis(dy, top, bottom, height),
+    )
+}
+
 
 pub(super) fn snap_angle(from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
     let dx = (to.0 - from.0) as f32;
@@ -162,7 +242,8 @@ pub(super) fn toolbar_width() -> i32 {
 
 
 pub(super) const TOOLBAR_ITEMS: &[(Action, bool)] = &[
-    (Action::Tool(Tool::Rect), false),
+    (Action::Tool(Tool::Move), false),
+    (Action::Tool(Tool::Rect), true),
     (Action::Tool(Tool::Square), false),
     (Action::Tool(Tool::Ellipse), false),
     (Action::Tool(Tool::Line), false),
@@ -356,6 +437,70 @@ mod drag_tests {
         for tool in [Tool::Text, Tool::Ocr, Tool::Translate, Tool::Pen, Tool::None] {
             assert!(shape_from_drag(tool, (0, 0), (100, 100), 1).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    fn bounds_after(shape: &Shape, dx: i32, dy: i32) -> (i32, i32, i32, i32) {
+        shape_bounds(&translate_shape(shape, dx, dy))
+    }
+
+    #[test]
+    fn translate_moves_every_shape_kind() {
+        let shapes = [
+            Shape::Arrow { a: (1, 2), b: (30, 40), stroke: 1 },
+            Shape::Rect { a: (1, 2), b: (30, 40), stroke: 1 },
+            Shape::Square { a: (1, 2), b: (30, 30), stroke: 1 },
+            Shape::Ellipse { a: (1, 2), b: (30, 40), stroke: 1 },
+            Shape::Line { a: (1, 2), b: (30, 40), stroke: 1 },
+            Shape::Marker { points: vec![(1, 2), (30, 40)], stroke: 1 },
+            Shape::Spotlight { a: (1, 2), b: (30, 40) },
+            Shape::Numbered { at: (10, 10), n: 3 },
+            Shape::Pen { points: vec![(1, 2), (30, 40)], stroke: 1 },
+            Shape::Text { at: (10, 20), text: "标注".into() },
+            Shape::Mosaic { a: (1, 2), b: (30, 40), stroke: 1 },
+        ];
+        for shape in &shapes {
+            let before = shape_bounds(shape);
+            let after = bounds_after(shape, 15, -10);
+            assert_eq!(
+                after,
+                (before.0 + 15, before.1 - 10, before.2 + 15, before.3 - 10),
+                "平移后包围盒应整体偏移"
+            );
+        }
+        let text = translate_shape(&Shape::Text { at: (10, 20), text: "标注".into() }, 5, 5);
+        assert!(matches!(text, Shape::Text { at: (15, 25), ref text } if text == "标注"));
+    }
+
+    #[test]
+    fn clamp_delta_keeps_shape_inside_image() {
+        let shape = Shape::Rect { a: (10, 10), b: (40, 30), stroke: 1 };
+        // 往左上拖出界 → 夹到贴边
+        assert_eq!(clamp_shape_delta(&shape, -100, -100, 200, 100), (-10, -10));
+        // 往右下拖出界 → 夹到贴边
+        assert_eq!(clamp_shape_delta(&shape, 500, 500, 200, 100), (160, 70));
+        // 界内原样保留
+        assert_eq!(clamp_shape_delta(&shape, 20, -5, 200, 100), (20, -5));
+    }
+
+    #[test]
+    fn clamp_delta_allows_dragging_back_from_outside() {
+        // 本来就在图外左边（比如画笔拖出了边界）：不能因为夹取反而跳一下
+        let shape = Shape::Line { a: (-20, 10), b: (10, 20), stroke: 1 };
+        assert_eq!(clamp_shape_delta(&shape, 0, 0, 200, 100), (0, 0));
+        // 往左继续出界被拦住，往右回来是允许的
+        assert_eq!(clamp_shape_delta(&shape, -50, 0, 200, 100).0, 0);
+        assert_eq!(clamp_shape_delta(&shape, 50, 0, 200, 100).0, 50);
+    }
+
+    #[test]
+    fn clamp_delta_does_not_freeze_shape_wider_than_image() {
+        let shape = Shape::Line { a: (0, 0), b: (300, 20), stroke: 1 };
+        assert_eq!(clamp_shape_delta(&shape, 40, 0, 200, 100), (40, 0));
     }
 }
 

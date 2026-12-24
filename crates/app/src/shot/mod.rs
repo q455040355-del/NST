@@ -3,7 +3,7 @@
 //! 交互参考 Snow Shot，但代码全部自己写，不引入其 GPL-3.0 实现：
 //!   Ctrl+Shift+A / 右键菜单「截图…」
 //!   → 全屏遮罩选区（带尺寸提示）
-//!   → 编辑窗（椭圆 / 箭头 / 矩形 / 画笔 / 文字 / 马赛克 / OCR，撤销、复制、保存、贴图；
+//!   → 编辑窗（椭圆 / 箭头 / 矩形 / 画笔 / 文字 / 马赛克 / OCR，可移动标注、撤销、复制、保存、贴图；
 //!     工具栏是微信那种一条图标底栏）
 //!
 //! 画面全部走 GDI 双缓冲；贴图窗口是置顶无边框窗口。
@@ -1226,8 +1226,10 @@ pub unsafe fn begin(panel: HWND) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
-    /// 没选任何工具：点图上是「不做任何事」，画布保持干净
+    /// 没选任何工具：可以拖动已有标注，空白处拖动平移图片
     None,
+    /// 选择 / 移动：拖动已有标注改位置，空白处拖动平移图片
+    Move,
     Arrow,
     Rect,
     /// 正方形画框（拖出来宽高始终一样）
@@ -1253,7 +1255,7 @@ enum Tool {
     Translate,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Shape {
     Arrow {
         a: (i32, i32),
@@ -1353,6 +1355,13 @@ struct TextEdit {
     width: i32,
 }
 
+/// 正在拖动的已有标注：索引、按下时的图片坐标、拖动前的快照
+struct MoveDrag {
+    index: usize,
+    origin: (i32, i32),
+    original: Shape,
+}
+
 struct Editor {
     base: Bitmap,
     /// 这块图在屏幕上的位置（滚动截图要按这个位置继续抓屏）
@@ -1364,8 +1373,12 @@ struct Editor {
     /// 左键拖拽平移：起点 + 起始的 image_left/top
     pan: Option<((i32, i32), (i32, i32))>,
     shapes: Vec<Shape>,
-    /// 撤销掉的图形（重做用；一旦画了新的就清空）
-    undone: Vec<Shape>,
+    /// 撤销历史：每次改动前存一份 shapes 快照，画、删、移动都能撤销
+    history: Vec<Vec<Shape>>,
+    /// 重做历史：撤销时把改动前的快照放进来，做了新改动就清空
+    future: Vec<Vec<Shape>>,
+    /// 正在拖动已有标注
+    moving: Option<MoveDrag>,
     /// 下一个序号
     next_number: i32,
     /// 美化：导出时加留白、背景和圆角
@@ -1415,7 +1428,9 @@ impl Default for Editor {
             zoom: 1.0,
             pan: None,
             shapes: Vec::new(),
-            undone: Vec::new(),
+            history: Vec::new(),
+            future: Vec::new(),
+            moving: None,
             next_number: 1,
             beautify: false,
             title_h: 0,
@@ -1486,6 +1501,7 @@ fn show_toast(hwnd: HWND, text: &str) {
 fn text_of_action(action: Action) -> &'static str {
     match action {
         Action::Tool(Tool::None) => "",
+        Action::Tool(Tool::Move) => "移动",
         Action::Tool(Tool::Arrow) => "箭头",
         Action::Tool(Tool::Rect) => "矩形",
         Action::Tool(Tool::Square) => "正方形",
@@ -1627,7 +1643,10 @@ unsafe fn rotate_editor(hwnd: HWND, editor: &mut Editor) {
             Shape::Text { at, .. } => *at = map(*at),
         }
     }
-    editor.undone.clear();
+    // 旋转改的是底图，旧的形状快照对不上新坐标，撤销/重做一起清掉
+    editor.history.clear();
+    editor.future.clear();
+    editor.moving = None;
 
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
@@ -1711,7 +1730,8 @@ fn draw_angle_hint(dc: HDC, from: (i32, i32), to: (i32, i32), scale: f32) {
 /// 拖拽时的选框：虚线边框 + 右上角的尺寸标签，让「框到哪儿」一眼看得见
 fn hint_for(tool: Tool) -> &'static str {
     match tool {
-        Tool::None => "选一个工具再画 · Enter/Ctrl+C 复制 · Ctrl+S 保存 · Esc 关闭",
+        Tool::None => "拖动标注移动位置 · 拖空白平移 · Enter/Ctrl+C 复制 · Ctrl+S 保存 · Esc 关闭",
+        Tool::Move => "拖动标注移动位置 · 拖空白平移",
         Tool::Text => "拖出文字位置后直接输入 · Enter 提交 · Esc 取消",
         Tool::Ellipse => "拖出椭圆 · Esc 取消",
         Tool::Square => "拖出正方形（宽高始终一样）· Esc 取消",
@@ -2205,7 +2225,9 @@ pub unsafe fn preview_png(path: &str) -> bool {
         zoom: preview_zoom,
         pan: None,
         shapes: Vec::new(),
-        undone: Vec::new(),
+        history: Vec::new(),
+        future: Vec::new(),
+        moving: None,
         next_number: 1,
         beautify: false,
         title_h: s(30.0),
@@ -2699,7 +2721,8 @@ fn icon_color(action: Action) -> (u32, u32) {
     const ORANGE: u32 = 0x000C58E9;
 
     match action {
-        Action::Tool(Tool::Rect)
+        Action::Tool(Tool::Move)
+        | Action::Tool(Tool::Rect)
         | Action::Tool(Tool::Square)
         | Action::Tool(Tool::Ellipse)
         | Action::Tool(Tool::Line)
@@ -2764,6 +2787,25 @@ fn draw_action_icon(dc: HDC, action: Action, rect: RECT, color: u32, stroke: u8,
         let by = cy + r;
 
         match action {
+            // ✥ 四向箭头（移动 / 选择）
+            Action::Tool(Tool::Move) => {
+                if let Some(tint) = fill {
+                    icon_fill_round(dc, 2, rx, ry, bx, by, tint);
+                }
+                icon_line(dc, cx - r, cy, cx + r, cy, pen, color);
+                icon_line(dc, cx, cy - r, cx, cy + r, pen, color);
+                let arm = s(3.6).max(2);
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (tx, ty) = (cx + dx * r, cy + dy * r);
+                    if dx != 0 {
+                        icon_line(dc, tx, ty, tx - dx * arm, ty - arm, pen, color);
+                        icon_line(dc, tx, ty, tx - dx * arm, ty + arm, pen, color);
+                    } else {
+                        icon_line(dc, tx, ty, tx - arm, ty - dy * arm, pen, color);
+                        icon_line(dc, tx, ty, tx + arm, ty - dy * arm, pen, color);
+                    }
+                }
+            }
             // ▢ 圆角矩形
             Action::Tool(Tool::Rect) => {
                 if let Some(tint) = fill {
@@ -3165,8 +3207,32 @@ fn beautify_bitmap(source: &Bitmap) -> Bitmap {
 impl Editor {
     /// 新画的图形入栈，同时把重做栈清掉（和常见编辑器一致）
     fn push_shape(&mut self, shape: Shape) {
+        self.history.push(self.shapes.clone());
         self.shapes.push(shape);
-        self.undone.clear();
+        self.future.clear();
+    }
+
+    /// 删掉一条标注；先存快照，Ctrl+Z 能恢复
+    fn remove_shape(&mut self, index: usize) {
+        if index >= self.shapes.len() {
+            return;
+        }
+        self.history.push(self.shapes.clone());
+        self.shapes.remove(index);
+        self.future.clear();
+    }
+
+    /// 拖动结束：真有位移才记一条历史，单击没动不留空撤销
+    fn commit_move(&mut self, drag: MoveDrag) {
+        if self.shapes.get(drag.index) == Some(&drag.original) {
+            return;
+        }
+        let mut before = self.shapes.clone();
+        if let Some(slot) = before.get_mut(drag.index) {
+            *slot = drag.original;
+        }
+        self.history.push(before);
+        self.future.clear();
     }
 
     /// 只为了给 composite 传一份 scale=1 的参数
@@ -3174,7 +3240,9 @@ impl Editor {
         Editor {
             base: self.base.clone(),
             shapes: self.shapes.clone(),
-            undone: Vec::new(),
+            history: Vec::new(),
+            future: Vec::new(),
+            moving: None,
             next_number: self.next_number,
             beautify: self.beautify,
             title_h: self.title_h,
@@ -3575,19 +3643,22 @@ unsafe fn editor_command(hwnd: HWND, action: Action) {
             let editor = &mut *editor;
             // 再点一次同一个工具就取消选中
             editor.tool = if editor.tool == tool { Tool::None } else { tool };
+            editor.moving = None;
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         Action::Undo => {
             let editor = &mut *editor;
-            if let Some(shape) = editor.shapes.pop() {
-                editor.undone.push(shape);
+            if let Some(previous) = editor.history.pop() {
+                editor.future.push(editor.shapes.clone());
+                editor.shapes = previous;
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         Action::Redo => {
             let editor = &mut *editor;
-            if let Some(shape) = editor.undone.pop() {
-                editor.shapes.push(shape);
+            if let Some(next) = editor.future.pop() {
+                editor.history.push(editor.shapes.clone());
+                editor.shapes = next;
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -3849,6 +3920,37 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             HTCLIENT as LRESULT
         }
+        WM_SETCURSOR => {
+            // 移动模式下鼠标停在标注上显示四向箭头；平移时显示手型
+            if (wparam & 0xFFFF) as u32 == HTCLIENT as u32 {
+                let editor = editor_state(hwnd);
+                if !editor.is_null() {
+                    let editor = &*editor;
+                    if editor.pan.is_some() {
+                        crate::ui::set_hand_cursor();
+                        return 1;
+                    }
+                    if editor.moving.is_some() {
+                        SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL));
+                        return 1;
+                    }
+                    if matches!(editor.tool, Tool::None | Tool::Move) {
+                        let mut point = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut point);
+                        ScreenToClient(hwnd, &mut point);
+                        if editor.scale.abs() > 1e-4 && hit_button(editor, point).is_none() {
+                            let ix = ((point.x - editor.image_left) as f32 / editor.scale) as i32;
+                            let iy = ((point.y - editor.image_top) as f32 / editor.scale) as i32;
+                            if shape_at(editor, (ix, iy)).is_some() {
+                                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL));
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CTLCOLOREDIT => {
             // 文字输入框：浅蓝底 + 深色字，图片上是白的也能看出输入框在哪
             let dc = wparam as HDC;
@@ -3933,9 +4035,17 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             let _ = &mut point;
             match editor.tool {
-                Tool::None => {
-                    // 没选工具：左键拖拽就是平移（放大之后用它看别处）
-                    editor.pan = Some(((point.x, point.y), (editor.image_left, editor.image_top)));
+                Tool::None | Tool::Move => {
+                    if let Some(index) = shape_at(editor, (ix, iy)) {
+                        editor.moving = Some(MoveDrag {
+                            index,
+                            origin: (ix, iy),
+                            original: editor.shapes[index].clone(),
+                        });
+                    } else {
+                        // 点在空白处：平移（放大之后用它看别处）
+                        editor.pan = Some(((point.x, point.y), (editor.image_left, editor.image_top)));
+                    }
                     SetCapture(hwnd);
                 }
                 Tool::Text | Tool::Ocr => {
@@ -4016,6 +4126,24 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return 0;
             }
 
+            if let Some(moving) = editor.moving.as_ref() {
+                let width = editor.base.width;
+                let height = editor.base.height;
+                let (dx, dy) = clamp_shape_delta(
+                    &moving.original,
+                    point.0 - moving.origin.0,
+                    point.1 - moving.origin.1,
+                    width,
+                    height,
+                );
+                let moved = translate_shape(&moving.original, dx, dy);
+                if let Some(slot) = editor.shapes.get_mut(moving.index) {
+                    *slot = moved;
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+
             if matches!(editor.tool, Tool::Pen | Tool::Marker) {
                 if let Some(last) = editor.pen_points.last() {
                     if (last.0 - point.0).abs() + (last.1 - point.1).abs() >= 2 {
@@ -4052,6 +4180,12 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return 0;
             }
 
+            if let Some(drag) = editor.moving.take() {
+                editor.commit_move(drag);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+
             // 按钮：松开时还停在同一个按钮上才算点击
             if let Some(action) = editor.pressed.take() {
                 let mut point = POINT {
@@ -4078,8 +4212,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         }
                         Tool::Eraser => {
                             if let Some(index) = shape_at(editor, at) {
-                                editor.shapes.remove(index);
-                                editor.undone.clear();
+                                editor.remove_shape(index);
                             }
                         }
                         _ => {}
@@ -4491,6 +4624,50 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+}
+
+#[cfg(test)]
+mod editor_history_tests {
+    use super::*;
+
+    fn rect(a: (i32, i32), b: (i32, i32)) -> Shape {
+        Shape::Rect { a, b, stroke: 1 }
+    }
+
+    #[test]
+    fn push_remove_and_move_are_one_undo_step_each() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (40, 40)));
+        editor.push_shape(rect((50, 50), (80, 80)));
+        assert_eq!(editor.shapes.len(), 2);
+
+        let drag = MoveDrag {
+            index: 0,
+            origin: (10, 10),
+            original: editor.shapes[0].clone(),
+        };
+        editor.shapes[0] = translate_shape(&editor.shapes[0], 20, 15);
+        editor.commit_move(drag);
+        assert_eq!(shape_bounds(&editor.shapes[0]), (30, 25, 60, 55));
+        assert_eq!(editor.history.len(), 3, "两次绘制 + 一次移动");
+
+        editor.remove_shape(1);
+        assert_eq!(editor.shapes.len(), 1);
+        assert_eq!(editor.history.len(), 4);
+    }
+
+    #[test]
+    fn click_without_moving_does_not_add_history() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (40, 40)));
+        let drag = MoveDrag {
+            index: 0,
+            origin: (10, 10),
+            original: editor.shapes[0].clone(),
+        };
+        editor.commit_move(drag);
+        assert_eq!(editor.history.len(), 1, "没位移不该多一条撤销");
     }
 }
 

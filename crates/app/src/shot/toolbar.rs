@@ -4,7 +4,7 @@
 
 use super::*;
 
-/// 画底部工具栏（26 个按钮 + 分组线 + hover 标签），返回它的矩形给窗口区域用
+/// 画底部工具栏（按钮 + 分组线 + hover 标签），返回它的矩形给窗口区域用
 pub(super) unsafe fn draw_toolbar(dc: HDC, editor: &mut Editor, client: RECT) -> RECT {
     // 这一趟绘制共用一块 GDI+ 画布：底栏、图标、标签都是抗锯齿的
     let _aa = crate::aa::begin(dc);
@@ -166,6 +166,7 @@ pub(super) unsafe fn draw_toolbar(dc: HDC, editor: &mut Editor, client: RECT) ->
 /// 工具 / 动作的快捷键：tooltip 里显示，键盘处理也按这张表走
 pub(super) fn shortcut_of(action: Action) -> &'static str {
     match action {
+        Action::Tool(Tool::Move) => "V",
         Action::Tool(Tool::Arrow) => "A",
         Action::Tool(Tool::Rect) => "R",
         Action::Tool(Tool::Square) => "Shift+R",
@@ -195,6 +196,7 @@ pub(super) fn shortcut_of(action: Action) -> &'static str {
 /// 字母键 → 工具（没按修饰键时生效）
 pub(super) fn tool_for_letter(key: u32, shift: bool) -> Option<Tool> {
     Some(match key {
+        0x56 => Tool::Move,       // V
         0x41 => Tool::Arrow,      // A
         0x52 => {
             if shift {
