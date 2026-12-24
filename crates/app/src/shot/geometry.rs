@@ -61,7 +61,12 @@ pub(super) fn shape_bounds(shape: &Shape) -> (i32, i32, i32, i32) {
         }
         Shape::Spotlight { a, b } => (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
         Shape::Numbered { at, .. } => (at.0 - 12, at.1 - 12, at.0 + 12, at.1 + 12),
-        Shape::Text { at, .. } => (at.0, at.1, at.0 + 80, at.1 + 24),
+        Shape::Text { at, text } => (
+            at.0,
+            at.1,
+            at.0 + text_shape_width(text),
+            at.1 + text_shape_height(),
+        ),
         Shape::Pen { points, .. } => {
             let mut left = i32::MAX;
             let mut top = i32::MAX;
@@ -83,11 +88,153 @@ pub(super) fn shape_bounds(shape: &Shape) -> (i32, i32, i32, i32) {
 }
 
 
+/// 文字标注的宽高（图片坐标）。
+/// 宽度用真实 GDI 字体量（和绘制用同一字号/DPI），宽字符 `W`、窄字符 `i` 不再被一刀切估算。
+/// 注意不能再用固定 80 图片像素当最小宽：那会让短文字离右边缘 80px 就夹住（高倍缩放下
+/// 屏幕上是几百像素空档），命中框也会大得离谱；短文字的易点范围放到 `shape_hit` 里按显示像素补。
+fn text_shape_width(text: &str) -> i32 {
+    super::measured_text_width(text).max(1)
+}
+
+/// 文字行高（图片坐标）：12pt 字体 16px，留一点行距；命中/夹取共用。
+fn text_shape_height() -> i32 {
+    (24.0 * super::ui_scale().max(0.5)).round() as i32
+}
+
+fn distance_to_segment(point: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f32 {
+    let (px, py) = (point.0 as f32, point.1 as f32);
+    let (ax, ay) = (a.0 as f32, a.1 as f32);
+    let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
+    let length_sq = dx * dx + dy * dy;
+    if length_sq < 1e-6 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / length_sq).clamp(0.0, 1.0);
+    let (cx, cy) = (ax + t * dx, ay + t * dy);
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn point_in_triangle(p: (i32, i32), a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
+    let cross = |o: (i32, i32), u: (i32, i32), v: (i32, i32)| -> i64 {
+        (u.0 - o.0) as i64 * (v.1 - o.1) as i64 - (u.1 - o.1) as i64 * (v.0 - o.0) as i64
+    };
+    let d1 = cross(a, b, p);
+    let d2 = cross(b, c, p);
+    let d3 = cross(c, a, p);
+    let has_neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let has_pos = d1 > 0 || d2 > 0 || d3 > 0;
+    !(has_neg && has_pos)
+}
+
+fn polyline_hit(points: &[(i32, i32)], at: (i32, i32), tolerance: f32) -> bool {
+    if points.is_empty() {
+        return false;
+    }
+    if points.len() == 1 {
+        return distance_to_segment(at, points[0], points[0]) <= tolerance;
+    }
+    points
+        .windows(2)
+        .any(|pair| distance_to_segment(at, pair[0], pair[1]) <= tolerance)
+}
+
+/// 箭头除了线身还有一整个三角形箭头：只测线身的话，点箭头翅膀/尾部会选不中。
+/// 箭头尺寸和 draw_arrow 同步（显示像素再除回图片坐标）。
+fn arrowhead_hit(
+    a: (i32, i32),
+    b: (i32, i32),
+    stroke: u8,
+    at: (i32, i32),
+    tolerance: f32,
+    scale: f32,
+) -> bool {
+    let dx = (b.0 - a.0) as f32;
+    let dy = (b.1 - a.1) as f32;
+    let length = (dx * dx + dy * dy).sqrt();
+    if length < 1e-3 {
+        return false;
+    }
+    let (ux, uy) = (dx / length, dy / length);
+    let scale = if scale.abs() < 1e-4 { 1.0 } else { scale.abs() };
+    let width = super::stroke_width(scale, stroke) as f32;
+    let head = (width * 4.5).max(10.0) / scale;
+    let spread = 0.42;
+    let (bx, by) = (b.0 as f32, b.1 as f32);
+    let round = |p: (f32, f32)| (p.0.round() as i32, p.1.round() as i32);
+    let p2 = round((bx - ux * head + uy * head * spread, by - uy * head - ux * head * spread));
+    let p3 = round((bx - ux * head - uy * head * spread, by - uy * head + ux * head * spread));
+    // 整个箭头三角形都算命中（低缩放时箭头在图片坐标里很大，只测边会漏掉中间）
+    point_in_triangle(at, b, p2, p3)
+        || distance_to_segment(at, b, p2) <= tolerance
+        || distance_to_segment(at, b, p3) <= tolerance
+        || distance_to_segment(at, p2, p3) <= tolerance
+}
+
+/// 线条类描边的命中容差（图片坐标）：显示留白 pad + 半个实际线宽。
+/// 线宽是 `2 * STROKE_FACTORS[stroke]` 个显示像素（见 `stroke_width`），除回缩放就是
+/// `STROKE_FACTORS[stroke]` 个图片像素——不能写成固定 2+stroke*2 图片像素，否则 600% 时
+/// 粗线/粗画笔的命中范围会从 18px 线边一直放宽到 40 多 px。
+fn stroke_hit_tolerance(pad: i32, stroke: u8) -> f32 {
+    pad as f32 + super::STROKE_FACTORS[stroke.min(2) as usize]
+}
+
+/// 高亮笔更粗：画笔画宽是 `9 * STROKE_FACTORS[stroke]`（显示像素），半宽换算回图片坐标是 4.5*factor。
+fn marker_hit_tolerance(pad: i32, stroke: u8) -> f32 {
+    pad as f32 + 4.5 * super::STROKE_FACTORS[stroke.min(2) as usize]
+}
+
+/// 命中判定：直线 / 箭头 / 画笔 / 高亮按真实几何算，不能拿包围盒凑合——
+/// 斜线的包围盒很大，点空白处也会把线拖走或删掉。
+pub(super) fn shape_hit(shape: &Shape, at: (i32, i32), pad: i32, scale: f32) -> bool {
+    let (left, top, right, bottom) = shape_bounds(shape);
+    let in_bbox =
+        at.0 >= left - pad && at.0 <= right + pad && at.1 >= top - pad && at.1 <= bottom + pad;
+    match shape {
+        Shape::Line { a, b, stroke } => {
+            distance_to_segment(at, *a, *b) <= stroke_hit_tolerance(pad, *stroke)
+        }
+        Shape::Arrow { a, b, stroke } => {
+            let tolerance = stroke_hit_tolerance(pad, *stroke);
+            distance_to_segment(at, *a, *b) <= tolerance
+                || arrowhead_hit(*a, *b, *stroke, at, tolerance, scale)
+        }
+        Shape::Pen { points, stroke } => {
+            polyline_hit(points, at, stroke_hit_tolerance(pad, *stroke))
+        }
+        Shape::Marker { points, stroke } => {
+            polyline_hit(points, at, marker_hit_tolerance(pad, *stroke))
+        }
+        Shape::Text { at: pos, text } => {
+            // 短文字的点击范围按「显示像素」给一个最小宽度（40 逻辑像素），
+            // 并跟着缩放换算回图片坐标；不能用固定 80 图片像素，放大到 600% 会变成几百像素的大框。
+            // 高度仍用文字行高（24*ui_scale 图片像素），上下再各留 pad。
+            let natural_w = text_shape_width(text) as f32;
+            let min_hit_w = 40.0 * super::ui_scale().max(0.5) / scale.abs().max(1e-4);
+            let p = pad as f32;
+            at.0 as f32 >= pos.0 as f32 - p
+                && at.0 as f32 <= pos.0 as f32 + natural_w.max(min_hit_w) + p
+                && at.1 >= pos.1 - pad
+                && at.1 <= pos.1 + text_shape_height() + pad
+        }
+        Shape::Numbered { at: center, .. } => {
+            let dx = (at.0 - center.0) as f32;
+            let dy = (at.1 - center.1) as f32;
+            // 画序号时半径有 7 显示像素的下限；缩放很小时图片坐标半径会远大于 12
+            let radius = 11.0_f32.max(7.0 / scale.abs().max(1e-4));
+            (dx * dx + dy * dy).sqrt() <= radius + pad as f32
+        }
+        _ => in_bbox,
+    }
+}
+
 pub(super) fn shape_at(editor: &Editor, at: (i32, i32)) -> Option<usize> {
-    const PAD: i32 = 6;
+    // 命中留白按 6 个「显示像素」换算成图片坐标：放大到 600% 不会隔老远就抓住标注，
+    // 缩小到 20% 时细线也还有点得中的范围
+    let pad = (6.0 / editor.scale.abs().max(1e-4))
+        .round()
+        .clamp(1.0, 80.0) as i32;
     for (index, shape) in editor.shapes.iter().enumerate().rev() {
-        let (left, top, right, bottom) = shape_bounds(shape);
-        if at.0 >= left - PAD && at.0 <= right + PAD && at.1 >= top - PAD && at.1 <= bottom + PAD {
+        if shape_hit(shape, at, pad, editor.scale) {
             return Some(index);
         }
     }
@@ -151,6 +298,74 @@ pub(super) fn translate_shape(shape: &Shape, dx: i32, dy: i32) -> Shape {
     }
 }
 
+/// 顺时针转 90° 后的形状（坐标仍是图片坐标）：和底图用同一个映射。
+/// `width`/`height` 是旋转前的底图宽高（旋转后宽高互换），文字块要用它们重新摆位。
+pub(super) fn rotate_shape(shape: &Shape, width: i32, height: i32) -> Shape {
+    let map = |point: (i32, i32)| (height - 1 - point.1, point.0);
+    match shape {
+        Shape::Arrow { a, b, stroke } => Shape::Arrow {
+            a: map(*a),
+            b: map(*b),
+            stroke: *stroke,
+        },
+        Shape::Rect { a, b, stroke } => Shape::Rect {
+            a: map(*a),
+            b: map(*b),
+            stroke: *stroke,
+        },
+        Shape::Square { a, b, stroke } => Shape::Square {
+            a: map(*a),
+            b: map(*b),
+            stroke: *stroke,
+        },
+        Shape::Ellipse { a, b, stroke } => Shape::Ellipse {
+            a: map(*a),
+            b: map(*b),
+            stroke: *stroke,
+        },
+        Shape::Line { a, b, stroke } => Shape::Line {
+            a: map(*a),
+            b: map(*b),
+            stroke: *stroke,
+        },
+        Shape::Marker { points, stroke } => Shape::Marker {
+            points: points.iter().map(|point| map(*point)).collect(),
+            stroke: *stroke,
+        },
+        Shape::Spotlight { a, b } => Shape::Spotlight {
+            a: map(*a),
+            b: map(*b),
+        },
+        Shape::Numbered { at, n } => Shape::Numbered {
+            at: map(*at),
+            n: *n,
+        },
+        Shape::Pen { points, stroke } => Shape::Pen {
+            points: points.iter().map(|point| map(*point)).collect(),
+            stroke: *stroke,
+        },
+        Shape::Text { at, text } => {
+            // 文字是横着画的、不随图旋转；按左上角单点映射会让整块文字溢出新图被裁掉。
+            // 把原文本框的右上角映射到新坐标，再收进新图范围：新宽=旧高，新高=旧宽。
+            let new_w = height.max(0);
+            let new_h = width.max(0);
+            let text_w = text_shape_width(text).min(new_w);
+            let text_h = text_shape_height().min(new_h);
+            let x = (height - at.1 - text_w).clamp(0, (new_w - text_w).max(0));
+            let y = at.0.clamp(0, (new_h - text_h).max(0));
+            Shape::Text {
+                at: (x, y),
+                text: text.clone(),
+            }
+        }
+        Shape::Mosaic { a, b, stroke } => Shape::Mosaic {
+            a: map(*a),
+            b: map(*b),
+            stroke: *stroke,
+        },
+    }
+}
+
 /// 移动已有标注时夹住位移：标注留在图片范围内；本来就在图外的也允许往回拖。
 /// 比图还宽的标注没法完全夹住，就让它自由移动，避免原地卡死。
 pub(super) fn clamp_shape_delta(
@@ -159,8 +374,19 @@ pub(super) fn clamp_shape_delta(
     dy: i32,
     width: i32,
     height: i32,
+    scale: f32,
 ) -> (i32, i32) {
-    let (left, top, right, bottom) = shape_bounds(shape);
+    // 序号在缩小显示时有最小 7px 半径（见 draw_numbered），换算回图片坐标会更大；
+    // 夹取按实际可见半径算，别把它夹得贴边裁掉半个圆
+    let (left, top, right, bottom) = match shape {
+        Shape::Numbered { at, .. } => {
+            let r = 11.0_f32
+                .max(7.0 / scale.abs().max(1e-4))
+                .ceil() as i32;
+            (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
+        }
+        _ => shape_bounds(shape),
+    };
     let axis = |delta: i32, low: i32, high: i32, limit: i32| -> i32 {
         if high - low > limit {
             delta
@@ -328,6 +554,29 @@ pub(super) fn client_to_image(
     (x.clamp(0, width), y.clamp(0, height))
 }
 
+/// 客户区坐标 → 图片坐标；点在图片外面就返回 None（不像 `client_to_image` 那样夹到边上）。
+/// 移动命中判定必须用这个：不然点在图片外的留白里，会被夹成边缘坐标而抓住贴边的标注。
+pub(super) fn client_to_image_checked(
+    point: (i32, i32),
+    image_left: i32,
+    image_top: i32,
+    scale: f32,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32)> {
+    if scale.abs() < 1e-4 {
+        return None;
+    }
+    let x = ((point.0 - image_left) as f32 / scale).floor() as i32;
+    let y = ((point.1 - image_top) as f32 / scale).floor() as i32;
+    // 图片像素范围是 [0, width) / [0, height)：正好落在右/下边界外侧那一个像素也要算图外
+    if x >= 0 && x < width && y >= 0 && y < height {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 /// 缩放之后，原锚点下的那个像素要仍然停在锚点上。
 pub(super) fn zoomed_origin(
     anchor: (i32, i32),
@@ -480,27 +729,260 @@ mod move_tests {
     fn clamp_delta_keeps_shape_inside_image() {
         let shape = Shape::Rect { a: (10, 10), b: (40, 30), stroke: 1 };
         // 往左上拖出界 → 夹到贴边
-        assert_eq!(clamp_shape_delta(&shape, -100, -100, 200, 100), (-10, -10));
+        assert_eq!(clamp_shape_delta(&shape, -100, -100, 200, 100, 1.0), (-10, -10));
         // 往右下拖出界 → 夹到贴边
-        assert_eq!(clamp_shape_delta(&shape, 500, 500, 200, 100), (160, 70));
+        assert_eq!(clamp_shape_delta(&shape, 500, 500, 200, 100, 1.0), (160, 70));
         // 界内原样保留
-        assert_eq!(clamp_shape_delta(&shape, 20, -5, 200, 100), (20, -5));
+        assert_eq!(clamp_shape_delta(&shape, 20, -5, 200, 100, 1.0), (20, -5));
     }
 
     #[test]
     fn clamp_delta_allows_dragging_back_from_outside() {
         // 本来就在图外左边（比如画笔拖出了边界）：不能因为夹取反而跳一下
         let shape = Shape::Line { a: (-20, 10), b: (10, 20), stroke: 1 };
-        assert_eq!(clamp_shape_delta(&shape, 0, 0, 200, 100), (0, 0));
+        assert_eq!(clamp_shape_delta(&shape, 0, 0, 200, 100, 1.0), (0, 0));
         // 往左继续出界被拦住，往右回来是允许的
-        assert_eq!(clamp_shape_delta(&shape, -50, 0, 200, 100).0, 0);
-        assert_eq!(clamp_shape_delta(&shape, 50, 0, 200, 100).0, 50);
+        assert_eq!(clamp_shape_delta(&shape, -50, 0, 200, 100, 1.0).0, 0);
+        assert_eq!(clamp_shape_delta(&shape, 50, 0, 200, 100, 1.0).0, 50);
     }
 
     #[test]
     fn clamp_delta_does_not_freeze_shape_wider_than_image() {
         let shape = Shape::Line { a: (0, 0), b: (300, 20), stroke: 1 };
-        assert_eq!(clamp_shape_delta(&shape, 40, 0, 200, 100), (40, 0));
+        assert_eq!(clamp_shape_delta(&shape, 40, 0, 200, 100, 1.0), (40, 0));
+    }
+
+    #[test]
+    fn short_text_can_move_near_right_edge_and_hitbox_scales_with_zoom() {
+        let dpi = super::ui_scale().max(0.5);
+        let text = Shape::Text { at: (10, 10), text: "A".into() };
+        let w = shape_bounds(&text).2 - 10;
+        // 300 宽的图：短文字应能拖到离右边缘只剩真实字宽，而不是被隐形的 80px 框挡住
+        let (dx, _) = clamp_shape_delta(&text, 500, 0, 300, 200, 1.0);
+        assert_eq!(10 + w + dx, 300, "短文字能贴到右边缘");
+        assert!(dx > 200, "不能再按 80 宽提前夹住: dx={dx}");
+        assert!(w < (80.0 * dpi) as i32, "真实字宽应小于旧的最小 80 宽");
+
+        // 600% 放大时，短文字命中范围不能按旧 80 图片像素放大成几百像素
+        let far = (10 + (80.0 * dpi) as i32, 20); // 旧框内、真实字和 40 逻辑像素命中区之外
+        assert!(
+            !shape_hit(&text, far, 1, 6.0),
+            "高倍缩放下短文字右侧远处不应命中: {far:?}"
+        );
+        let near = (10 + w, 20);
+        assert!(shape_hit(&text, near, 1, 6.0), "真实字右侧附近仍要能点中");
+    }
+
+    #[test]
+    fn numbered_clamp_uses_visible_radius_at_low_zoom() {
+        // 缩小到 0.138 倍时红圈半径约 7/0.138≈51 图片像素；夹取不能用 ±12
+        let shape = Shape::Numbered { at: (60, 60), n: 1 };
+        // 往左最多只能拖到圆心 x=51：dx = -9（边界 0..200）
+        assert_eq!(clamp_shape_delta(&shape, -100, 0, 200, 100, 0.138).0, -9);
+        // 放大到 6 倍：半径回到 11（最小显示半径不再生效），往左最多拖 -49
+        assert_eq!(clamp_shape_delta(&shape, -100, 0, 200, 100, 6.0).0, -49);
+    }
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+
+    #[test]
+    fn line_arrow_pen_hit_only_near_their_stroke() {
+        let line = Shape::Line { a: (0, 0), b: (100, 100), stroke: 0 };
+        assert!(shape_hit(&line, (50, 50), 6, 1.0), "线上要能点中");
+        assert!(shape_hit(&line, (52, 50), 6, 1.0), "线附近要能点中");
+        assert!(!shape_hit(&line, (100, 0), 6, 1.0), "包围盒空角不算点中");
+        let arrow = Shape::Arrow { a: (0, 100), b: (100, 0), stroke: 1 };
+        assert!(shape_hit(&arrow, (50, 50), 6, 1.0));
+        assert!(shape_hit(&arrow, (93, 18), 6, 1.0), "箭头翅膀也要能点中");
+        assert!(shape_hit(&arrow, (94, 11), 6, 1.0), "箭头三角形内部也要能点中");
+        assert!(!shape_hit(&arrow, (65, 65), 6, 1.0));
+        assert!(!shape_hit(&arrow, (0, 0), 6, 1.0));
+        let pen = Shape::Pen { points: vec![(0, 0), (100, 0)], stroke: 0 };
+        assert!(shape_hit(&pen, (50, 4), 6, 1.0));
+        assert!(!shape_hit(&pen, (50, 40), 6, 1.0));
+        let marker = Shape::Marker { points: vec![(10, 10), (10, 90)], stroke: 2 };
+        assert!(shape_hit(&marker, (25, 50), 6, 1.0), "粗高亮笔要按笔宽放宽");
+        assert!(!shape_hit(&marker, (60, 50), 6, 1.0));
+    }
+
+    #[test]
+    fn box_shapes_still_hit_inside() {
+        let rect = Shape::Rect { a: (10, 10), b: (60, 50), stroke: 0 };
+        assert!(shape_hit(&rect, (30, 30), 6, 1.0));
+        assert!(!shape_hit(&rect, (100, 30), 6, 1.0));
+        let mosaic = Shape::Mosaic { a: (0, 0), b: (20, 20), stroke: 0 };
+        assert!(shape_hit(&mosaic, (10, 10), 6, 1.0));
+        let numbered = Shape::Numbered { at: (50, 50), n: 1 };
+        assert!(shape_hit(&numbered, (55, 55), 6, 1.0));
+        assert!(!shape_hit(&numbered, (70, 50), 6, 1.0));
+    }
+
+    #[test]
+    fn hit_pad_tracks_zoom() {
+        let mut editor = Editor::default();
+        editor.shapes.push(Shape::Line {
+            a: (0, 0),
+            b: (100, 0),
+            stroke: 0,
+        });
+        // 放大 6 倍：留白约 1 图片像素（=6 显示像素），离开 8px 不该抓到
+        editor.scale = 6.0;
+        assert!(shape_at(&editor, (50, 2)).is_some());
+        assert!(shape_at(&editor, (50, 8)).is_none(), "高倍缩放不能隔老远选中");
+        // 缩小到 20%：留白换算成约 30 图片像素
+        editor.scale = 0.2;
+        assert!(shape_at(&editor, (50, 20)).is_some(), "缩小时细线也要能点中");
+        assert!(shape_at(&editor, (50, 50)).is_none());
+    }
+
+    #[test]
+    fn thick_stroke_hit_tolerance_scales_with_zoom() {
+        // 粗线 stroke=2：实际显示半宽 = 18 显示像素；命中容差应为 pad(6) + 半宽 = 24 显示像素。
+        let line = Shape::Line { a: (0, 0), b: (100, 0), stroke: 2 };
+        // 100%：容差 6+3=9 图片像素（旧公式 12，多出 3px）
+        assert!(shape_hit(&line, (50, 9), 6, 1.0));
+        assert!(!shape_hit(&line, (50, 10), 6, 1.0));
+        // 600%：pad=1，容差 1+3=4 图片像素=24 显示像素（旧公式 7 图片像素=42 显示像素）
+        assert!(shape_hit(&line, (50, 4), 1, 6.0));
+        assert!(!shape_hit(&line, (50, 5), 1, 6.0), "高倍下粗线不能从 30px 外抓走");
+
+        // 高亮笔 stroke=2：画宽 27 图片像素（半宽 13.5），100% 容差 6+13.5=19.5；
+        // 600% pad=1 → 14.5 图片像素（旧公式 13，连可见边缘都点不中）
+        let marker = Shape::Marker { points: vec![(0, 0), (0, 100)], stroke: 2 };
+        assert!(shape_hit(&marker, (19, 50), 6, 1.0));
+        assert!(!shape_hit(&marker, (20, 50), 6, 1.0));
+        assert!(shape_hit(&marker, (14, 50), 1, 6.0));
+        assert!(!shape_hit(&marker, (15, 50), 1, 6.0));
+    }
+
+    #[test]
+    fn numbered_hit_tracks_min_screen_radius_at_low_zoom() {
+        let mut editor = Editor::default();
+        editor.shapes.push(Shape::Numbered { at: (100, 100), n: 1 });
+        // 缩小到约 0.138 倍：红圈半径约 7/0.138≈51 图片像素，点圆内偏右 70px 仍要能选中
+        editor.scale = 0.138;
+        assert!(shape_at(&editor, (170, 100)).is_some(), "缩小时圆内要点得中");
+        assert!(shape_at(&editor, (220, 100)).is_none());
+        // 放大到 6 倍：半径就是 11 图片像素 + 留白
+        editor.scale = 6.0;
+        assert!(shape_at(&editor, (112, 100)).is_some());
+        assert!(shape_at(&editor, (115, 100)).is_none());
+    }
+
+    #[test]
+    fn text_bounds_use_real_font_and_grow_with_long_text() {
+        let dpi = super::ui_scale().max(0.5);
+        let min_w = (80.0 * dpi).round() as i32;
+        let tall = (24.0 * dpi).round() as i32;
+        let short = Shape::Text { at: (10, 10), text: "A".into() };
+        let short_bounds = shape_bounds(&short);
+        assert_eq!(
+            (short_bounds.0, short_bounds.1, short_bounds.3),
+            (10, 10, 10 + tall),
+            "短文字的行高不变"
+        );
+        assert!(
+            short_bounds.2 > 10 && short_bounds.2 < 10 + min_w,
+            "短文字包围盒按真实字宽，不再虚占 80 宽: {:?}",
+            short_bounds
+        );
+        let long = Shape::Text { at: (10, 10), text: "a".repeat(30) };
+        let (left, top, right, bottom) = shape_bounds(&long);
+        assert_eq!((left, top, bottom), (10, 10, 10 + tall));
+        assert!(right > 10 + min_w, "长文字宽度要超过最小留白");
+        assert!(
+            shape_hit(&long, (right - 4, 20), 6, 1.0),
+            "长文字末尾也要能点中"
+        );
+        // 真实字体下宽字符 / 窄字符宽度必须拉开，不能一样宽
+        let wide = Shape::Text { at: (0, 0), text: "WWWWWWWWWW".into() };
+        let narrow = Shape::Text { at: (0, 0), text: "iiiiiiiiii".into() };
+        let wide_w = shape_bounds(&wide).2;
+        let narrow_w = shape_bounds(&narrow).2;
+        assert!(wide_w > narrow_w, "W 串应比 i 串宽：{wide_w} vs {narrow_w}");
+        let cjk = Shape::Text { at: (0, 0), text: "中文标注测试呀".into() };
+        assert!(
+            shape_bounds(&cjk).2 > min_w,
+            "7 个汉字应比最小留白宽"
+        );
+    }
+
+    #[test]
+    fn checked_conversion_rejects_points_outside_image() {
+        // 图在 (50, 30)，放大 2 倍，500x500
+        assert_eq!(
+            client_to_image_checked((150, 130), 50, 30, 2.0, 500, 500),
+            Some((50, 50))
+        );
+        assert_eq!(
+            client_to_image_checked((49, 130), 50, 30, 2.0, 500, 500),
+            None,
+            "左边界外一点点也不能被夹成 0"
+        );
+        assert_eq!(
+            client_to_image_checked((150, 29), 50, 30, 2.0, 500, 500),
+            None
+        );
+        assert_eq!(
+            client_to_image_checked((150, 130), 50, 30, 0.0, 500, 500),
+            None,
+            "异常缩放不能当成命中"
+        );
+        // 图片像素 (0..499)，右下边界外侧那个像素不算图内
+        assert_eq!(
+            client_to_image_checked((50 + 500 * 2, 30 + 10), 50, 30, 2.0, 500, 500),
+            None
+        );
+        assert_eq!(
+            client_to_image_checked((50 + 499 * 2, 30 + 10), 50, 30, 2.0, 500, 500),
+            Some((499, 5))
+        );
+    }
+
+    #[test]
+    fn rotate_shape_maps_every_kind() {
+        let (w, h) = (100, 100);
+        let rect = rotate_shape(&Shape::Rect { a: (1, 2), b: (30, 40), stroke: 1 }, w, h);
+        assert_eq!(shape_bounds(&rect), (59, 1, 97, 30));
+        let line = rotate_shape(&Shape::Line { a: (10, 20), b: (30, 40), stroke: 0 }, w, h);
+        assert!(matches!(line, Shape::Line { a: (79, 10), b: (59, 30), .. }));
+        let pen = rotate_shape(
+            &Shape::Pen { points: vec![(0, 0), (5, 10)], stroke: 0 },
+            w,
+            h,
+        );
+        assert!(matches!(pen, Shape::Pen { ref points, .. } if points == &[(99, 0), (89, 5)]));
+        // 文字不随图旋转：按右上角映射后再夹进新图，不能整块跑到图外
+        let text_w = text_shape_width("标");
+        let text_h = text_shape_height();
+        let exp_x = (h - 6 - text_w).clamp(0, (h - text_w).max(0));
+        let exp_y = 4.clamp(0, (w - text_h).max(0));
+        let text = rotate_shape(&Shape::Text { at: (4, 6), text: "标".into() }, w, h);
+        assert!(
+            matches!(text, Shape::Text { at, ref text } if at == (exp_x, exp_y) && text == "标")
+        );
+        let numbered = rotate_shape(&Shape::Numbered { at: (10, 90), n: 2 }, w, h);
+        assert!(matches!(numbered, Shape::Numbered { at: (9, 10), n: 2 }));
+        let spotlight = rotate_shape(&Shape::Spotlight { a: (0, 0), b: (10, 20) }, w, h);
+        assert_eq!(shape_bounds(&spotlight), (79, 0, 99, 10));
+    }
+
+    #[test]
+    fn rotate_text_stays_inside_rotated_image() {
+        // 400x200 的图，长文字放在左上；旋转后新图 200x400，文字不能从右边溢出
+        let text = "中文标注测试呀";
+        let rotated = rotate_shape(
+            &Shape::Text { at: (10, 10), text: text.into() },
+            400,
+            200,
+        );
+        let (left, top, right, bottom) = shape_bounds(&rotated);
+        assert!(left >= 0 && top >= 0, "旋转后文字左上不能为负");
+        assert!(right <= 200, "旋转后文字不能超出新图宽度: {right}");
+        assert!(bottom <= 400, "旋转后文字不能超出新图高度: {bottom}");
     }
 }
 

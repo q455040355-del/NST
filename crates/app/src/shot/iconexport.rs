@@ -19,6 +19,7 @@ fn icon_specs() -> Vec<(Action, &'static str, &'static str)> {
     let mut specs = Vec::new();
     for (action, _separator) in TOOLBAR_ITEMS.iter().copied() {
         let (slug, title) = match action {
+            Action::Tool(Tool::Move) => ("move", "移动"),
             Action::Tool(Tool::Rect) => ("rect", "矩形"),
             Action::Tool(Tool::Square) => ("square", "正方形"),
             Action::Tool(Tool::Ellipse) => ("ellipse", "椭圆"),
@@ -257,4 +258,40 @@ unsafe fn write_contact_sheet(
     }
     DeleteObject(dib as *mut _);
     DeleteDC(dc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 工具栏加了按钮但导出表忘了加：导出的图标总表会少一格、序号对不上
+    #[test]
+    fn icon_specs_cover_every_toolbar_action() {
+        let specs = icon_specs();
+        for (action, _) in TOOLBAR_ITEMS.iter().copied() {
+            assert!(
+                specs.iter().any(|(spec_action, _, _)| *spec_action == action),
+                "图标导出表漏了工具栏按钮"
+            );
+        }
+        assert_eq!(specs.len(), TOOLBAR_ITEMS.len() + 3, "工具栏 + 窗口栏三个按钮");
+        assert!(specs.iter().all(|(_, slug, title)| !slug.is_empty() && !title.is_empty()));
+
+        // 导出顺序（除自绘的「移动」外）必须和 pack_index 的素材格顺序一致，
+        // 否则重新画 icons.png 时按导出序号摆格子会把整排图标错位
+        let mut last_pack: Option<usize> = None;
+        for (action, _, _) in &specs {
+            if let Some(index) = pack_index(*action) {
+                if let Some(previous) = last_pack {
+                    assert!(
+                        index > previous,
+                        "导出顺序和素材包格号不一致：{previous} -> {index}"
+                    );
+                }
+                last_pack = Some(index);
+            }
+        }
+        assert_eq!(last_pack, Some(PACK_COUNT - 1), "最后一个素材格是 Done");
+        assert!(pack_index(Action::Tool(Tool::Move)).is_none(), "移动走自绘");
+    }
 }

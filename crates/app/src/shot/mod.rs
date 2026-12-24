@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -1362,6 +1362,19 @@ struct MoveDrag {
     original: Shape,
 }
 
+/// 一步撤销要恢复的完整编辑状态
+#[derive(Clone)]
+struct HistoryState {
+    shapes: Vec<Shape>,
+    next_number: i32,
+}
+
+/// 这次平移是哪个键发起的：只有发起平移的那个键抬起才结束平移
+const PAN_NONE: u8 = 0;
+const PAN_LEFT: u8 = 1;
+const PAN_RIGHT: u8 = 2;
+const PAN_MIDDLE: u8 = 3;
+
 struct Editor {
     base: Bitmap,
     /// 这块图在屏幕上的位置（滚动截图要按这个位置继续抓屏）
@@ -1372,13 +1385,17 @@ struct Editor {
     zoom: f32,
     /// 左键拖拽平移：起点 + 起始的 image_left/top
     pan: Option<((i32, i32), (i32, i32))>,
+    /// 这次平移由哪个键发起（PAN_*）：混按多个鼠标键时，只有发起的那个键抬起才结束平移
+    pan_source: u8,
     shapes: Vec<Shape>,
-    /// 撤销历史：每次改动前存一份 shapes 快照，画、删、移动都能撤销
-    history: Vec<Vec<Shape>>,
+    /// 撤销历史：每次改动前存一份状态快照，画、删、移动都能撤销（序号也一起恢复）
+    history: Vec<HistoryState>,
     /// 重做历史：撤销时把改动前的快照放进来，做了新改动就清空
-    future: Vec<Vec<Shape>>,
+    future: Vec<HistoryState>,
     /// 正在拖动已有标注
     moving: Option<MoveDrag>,
+    /// 正在主动调用 ReleaseCapture：同步收到的 WM_CAPTURECHANGED 不该清掉待收笔状态
+    releasing: bool,
     /// 下一个序号
     next_number: i32,
     /// 美化：导出时加留白、背景和圆角
@@ -1427,10 +1444,12 @@ impl Default for Editor {
             base_scale: 1.0,
             zoom: 1.0,
             pan: None,
+            pan_source: PAN_NONE,
             shapes: Vec::new(),
             history: Vec::new(),
             future: Vec::new(),
             moving: None,
+            releasing: false,
             next_number: 1,
             beautify: false,
             title_h: 0,
@@ -1474,6 +1493,43 @@ const NUMBER_RED: u32 = 0x0040_43E6;
 
 fn editor_state(hwnd: HWND) -> *mut Editor {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Editor }
+}
+
+/// 抬起发起平移的那个鼠标键才结束平移；别的键（或根本没在平移）直接忽略，
+/// 不能顺手 ReleaseCapture，否则会把左键正在进行的拖拽/绘制打断。
+unsafe fn end_pan(hwnd: HWND, source: u8) {
+    let editor = editor_state(hwnd);
+    if editor.is_null() {
+        return;
+    }
+    let editor = &mut *editor;
+    if editor.pan.is_none() || editor.pan_source != source {
+        return;
+    }
+    editor.pan = None;
+    editor.pan_source = PAN_NONE;
+    release_capture_self(hwnd);
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
+/// 从 lParam 拆出有符号坐标。
+/// 鼠标捕获时客户区坐标可能为负（拖出窗口左/上边）；WM_NCHITTEST 和 WM_MOUSEWHEEL 里
+/// 放的是屏幕坐标，副屏在主屏左/上方时也是负数。直接 `& 0xFFFF` 会变成 6 万多，导致错位。
+fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    ((lparam as i16) as i32, ((lparam >> 16) as i16) as i32)
+}
+
+/// 自己调 ReleaseCapture：会同步触发 WM_CAPTURECHANGED，打个标记让处理器放行，
+/// 由调用方（WM_LBUTTONUP / WM_RBUTTONUP / 标题栏拖动）自己收尾。
+unsafe fn release_capture_self(hwnd: HWND) {
+    let editor = editor_state(hwnd);
+    if !editor.is_null() {
+        (*editor).releasing = true;
+    }
+    ReleaseCapture();
+    if !editor.is_null() {
+        (*editor).releasing = false;
+    }
 }
 
 /// 底部小提示：显示 1.4 秒后自己消失。
@@ -1554,30 +1610,38 @@ fn squared(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
     )
 }
 
-/// 让窗口刚好装下「当前缩放下的图 + 底栏 + 提示」。
+/// 客户区首选宽度：装得下图片和整条工具栏，并给工具栏两侧各留 s(8) 的边距。
+/// open_editor / fit_window / 换屏重排 / 绘制兜底都用它，避免各算各的导致窗口反复长胖。
+fn preferred_client_width(image_w: i32) -> i32 {
+    image_w.max(toolbar_width() + s(16.0)).max(s(240.0))
+}
+
+/// 让窗口刚好装下「当前缩放下的图 + 标题栏 + 底栏」。
 /// 缩放、旋转之后都调一次：不然图缩了窗口还留着，底下就是一大片空白。
 unsafe fn fit_window_to_image(hwnd: HWND, editor: &mut Editor) {
-    let toolbar = s(44.0);
-    let hint = s(24.0);
-    let _ = (toolbar, hint);
-    let mut cursor = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut cursor);
-    let work = crate::work_area_at(cursor);
+    // 用窗口中心所在显示器的工作区：用户可能把鼠标甩到另一块屏上再滚轮缩放，
+    // 按光标所在屏算会把窗口挪到另一块屏去
+    let mut rect: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rect);
+    let anchor = POINT {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    };
+    let work = crate::work_area_at(anchor);
     let max_w = (work.right - work.left - s(24.0)).max(s(320.0));
     let max_h = ((work.bottom - work.top) - s(48.0)).max(s(240.0));
 
     let image_w = (editor.base.width as f32 * editor.scale).round() as i32;
     let image_h = (editor.base.height as f32 * editor.scale).round() as i32;
-    let margin = editor.bottom_strip;
-    let mut width = image_w.max(toolbar_width()).max(s(240.0)).min(max_w);
+    // 窗口高度要算上顶部标题栏：漏了它会让窗口矮 30px，图片底部被裁掉
+    let margin = editor.title_h + editor.bottom_strip;
+    let mut width = preferred_client_width(image_w).min(max_w);
     let mut height = image_h + margin;
     if height > max_h {
         height = max_h;
     }
     width = width.max(s(240.0));
 
-    let mut rect: RECT = std::mem::zeroed();
-    GetWindowRect(hwnd, &mut rect);
     let mut x = rect.left;
     let mut y = rect.top;
     if x + width > work.right {
@@ -1607,6 +1671,8 @@ unsafe fn rotate_editor(hwnd: HWND, editor: &mut Editor) {
     if width <= 0 || height <= 0 {
         return;
     }
+    // 转之前先把还在拖的标注落定，历史快照才能跟当前坐标一起转
+    editor.finish_move();
     let mut rotated = Bitmap {
         width: height,
         height: width,
@@ -1620,48 +1686,42 @@ unsafe fn rotate_editor(hwnd: HWND, editor: &mut Editor) {
         }
     }
     editor.base = rotated;
-
-    let map = |point: (i32, i32)| (height - 1 - point.1, point.0);
-    for shape in editor.shapes.iter_mut() {
-        match shape {
-            Shape::Arrow { a, b, .. }
-            | Shape::Rect { a, b, .. }
-            | Shape::Square { a, b, .. }
-            | Shape::Ellipse { a, b, .. }
-            | Shape::Line { a, b, .. }
-            | Shape::Spotlight { a, b }
-            | Shape::Mosaic { a, b, .. } => {
-                *a = map(*a);
-                *b = map(*b);
-            }
-            Shape::Pen { points, .. } | Shape::Marker { points, .. } => {
-                for point in points.iter_mut() {
-                    *point = map(*point);
-                }
-            }
-            Shape::Numbered { at, .. } => *at = map(*at),
-            Shape::Text { at, .. } => *at = map(*at),
-        }
+    // 底图缓存（常驻 DIB）是旧方向的，不丢掉的话下一帧会拿旧像素按新宽高去 blit：
+    // 画面上底图还是旧的/花屏，只有标注转过去了。丢掉让下一帧按新底图重建。
+    if let Some((dc, dib)) = editor.source.take() {
+        DeleteObject(dib as *mut _);
+        DeleteDC(dc);
     }
-    // 旋转改的是底图，旧的形状快照对不上新坐标，撤销/重做一起清掉
-    editor.history.clear();
-    editor.future.clear();
+
+    // 旋转改的是底图：当前图形和历史快照一起转，别让旋转后 Ctrl+Z 失效，
+    // 也别让旧快照恢复出旋转前的坐标
+    editor.rotate_shapes(width, height);
     editor.moving = None;
 
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
-    let view_h = editor_view_height(client);
-    if client.right > 0 && view_h > 0 {
-        // 转完长宽互换，重新挑一个「整张塞得下」的比例
-        let fit = (client.right as f32 / editor.base.width as f32)
-            .min(view_h as f32 / editor.base.height as f32);
-        editor.scale = fit.min(4.0).max(0.05);
-        clamp_image(editor, client);
-    }
+    let mut rect: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rect);
+    let anchor = POINT {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    };
+    let work = crate::work_area_at(anchor);
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    refit_after_rotate(editor, client, work_w, work_h);
+    let panning = editor.pan.is_some();
     editor.drag_from = None;
     editor.drag_to = None;
     editor.pen_points.clear();
     fit_window_to_image(hwnd, editor);
+    if panning {
+        // 右键/中键拖着平移时按 Ctrl+R：旋转会改 scale/窗口位置，平移基准必须跟着挪到新位置上
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        ScreenToClient(hwnd, &mut cursor);
+        editor.pan = Some(((cursor.x, cursor.y), (editor.image_left, editor.image_top)));
+    }
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
@@ -1820,9 +1880,10 @@ unsafe fn editor_paint(hwnd: HWND) {
     }
     editor_draw(dc, editor, client);
     // 工具栏不缩，如果窗口还比它窄（截图很窄 / 缩放比例换算差一点），
-    // 就把窗口撑到刚好装下整条工具条，别让最右边的 ✓ 被切掉
+    // 就把窗口撑到刚好装下整条工具条 + 两侧边距，别让最右边的 ✓ 被切掉。
+    // 宽度用 preferred_client_width 算，别按 bar.right+10 递推（会每帧长几像素、图片也不居中）。
     {
-        let need = editor.bar.right + s(10.0);
+        let need = preferred_client_width(0);
         if need > client.right {
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut rect);
@@ -1835,6 +1896,12 @@ unsafe fn editor_paint(hwnd: HWND) {
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            // 窗口变宽后把图片重新居中，别让图和居中的标题栏错位
+            let mut new_client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut new_client);
+            clamp_image(editor, new_client);
+            // 这一帧的背缓冲/窗口区域还是旧宽度，强制再绘一帧让新宽度生效
+            InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
 
@@ -1899,16 +1966,27 @@ unsafe fn editor_paint(hwnd: HWND) {
     }
 }
 
-/// 把编辑窗画进任意 DC（窗口用背缓冲，预览用离屏 DIB）
-/// 图片显示区高度（窗口底部留给工具栏和提示条）
-fn editor_view_height(client: RECT) -> i32 {
-    // 底部留一条带子给工具栏（那条带子会被窗口区域裁掉，看起来是透明的）
-    client.bottom.max(0)
+/// 图片显示区高度：去掉顶部窗口栏和底部工具栏带子后，真正能显示图片的高度
+fn editor_visible_height(editor: &Editor, client: RECT) -> i32 {
+    (client.bottom - editor.title_h - editor.bottom_strip).max(0)
 }
 
+/// 整张图塞进可视区的缩放比例（旋转后重新适配用）
+fn fit_scale(width: i32, height: i32, view_w: i32, view_h: i32) -> f32 {
+    if width <= 0 || height <= 0 || view_w <= 0 || view_h <= 0 {
+        return 1.0;
+    }
+    // 下限放到 0.001：滚动长图（比如 40000px 高）打开时适配比例本来就可能小于 0.05，
+    // 旋转后不能反被 0.05 的下限“放大”到超出工作区
+    (view_w as f32 / width as f32)
+        .min(view_h as f32 / height as f32)
+        .clamp(0.001, 4.0)
+}
+
+/// 把编辑窗画进任意 DC（窗口用背缓冲，预览用离屏 DIB）
 /// 缩放之后把图片夹回显示区：比显示区小就居中，比它大就不许整块划出去
 fn clamp_image(editor: &mut Editor, client: RECT) {
-    let view_h = editor_view_height(client);
+    let view_h = editor_visible_height(editor, client);
     let width = (editor.base.width as f32 * editor.scale) as i32;
     let height = (editor.base.height as f32 * editor.scale) as i32;
     if width <= client.right {
@@ -1917,16 +1995,44 @@ fn clamp_image(editor: &mut Editor, client: RECT) {
         editor.image_left = editor.image_left.clamp(client.right - width, 0);
     }
     // 图片始终贴顶：垂直居中会留一条空白带，点上去会被当成「在图片外」而没反应。
-    // 注意 clamp 的 min 必须 <= max：图比显示区矮的时候 view_h - height 是正数，
+    // 注意 clamp 的 min 必须 <= max：图比显示区矮的时候 title + view_h - height 是正数，
     // 直接 clamp(正数, 0) 会 panic（之前就是这个把整个绘制打断的）。
     // 上面是窗口栏、下面是工具栏带子，图片在中间这段里活动
     let title = editor.title_h;
-    let view_h = (view_h - editor.bottom_strip).max(0);
-    if height >= view_h - title {
-        editor.image_top = editor.image_top.clamp(view_h - height, title);
+    if height >= view_h {
+        editor.image_top = editor.image_top.clamp(title + view_h - height, title);
     } else {
         editor.image_top = title;
     }
+}
+
+/// 旋转后按新方向重新适配整张图：按工作区选比例（和 open_editor 同一套 85%/80% 规则），
+/// 不能拿旋转前的旧窗口高度去套，否则小图转个方向就被缩成一半。
+/// 同时把缩放基准重置成新适配比例：否则 base_scale/zoom 还是旋转前的值，
+/// 之后 Ctrl+0 会回到旧方向的适配比例，滚轮倍率范围也会错。
+fn refit_after_rotate(editor: &mut Editor, client: RECT, work_w: i32, work_h: i32) {
+    let view_w = ((work_w.max(1) as f32) * 0.85).round() as i32;
+    let view_h = (((work_h.max(1) as f32) * 0.8).round() as i32
+        - editor.title_h
+        - editor.bottom_strip)
+        .max(1);
+    let fitted = fit_scale(editor.base.width, editor.base.height, view_w, view_h).min(1.0);
+    editor.scale = fitted;
+    editor.base_scale = fitted;
+    editor.zoom = 1.0;
+    clamp_image(editor, client);
+}
+
+/// 键盘缩放锚点：图片可视区中心（不含标题栏和工具栏带子）
+unsafe fn editor_zoom_anchor(hwnd: HWND, client: RECT) -> (i32, i32) {
+    let state = editor_state(hwnd);
+    let center_y = if state.is_null() {
+        client.bottom / 2
+    } else {
+        let editor = &*state;
+        editor.title_h + editor_visible_height(editor, client) / 2
+    };
+    (client.right / 2, center_y)
 }
 
 /// 按倍数缩放，锚点（客户区坐标）下的那个像素保持不动
@@ -1935,6 +2041,8 @@ pub(crate) unsafe fn editor_zoom(hwnd: HWND, factor: f32, anchor: (i32, i32)) {
     if state.is_null() {
         return;
     }
+    // 文字输入框开着时先提交：缩放会改 image_left/scale，EDIT 子窗不会跟着动
+    commit_text(hwnd);
     let editor = &mut *state;
     let old_scale = editor.scale.max(1e-4);
     let zoom = (editor.zoom * factor).clamp(0.2, 6.0);
@@ -1942,6 +2050,9 @@ pub(crate) unsafe fn editor_zoom(hwnd: HWND, factor: f32, anchor: (i32, i32)) {
     if (new_scale - old_scale).abs() < 1e-5 {
         return;
     }
+    // 拖标注时滚轮缩放：旧 origin 是按旧 scale 算的，接着拖会跳，先把这次移动落定
+    editor.finish_move();
+    let panning = editor.pan.is_some();
     let ratio = new_scale / old_scale;
     editor.image_left = anchor.0 - ((anchor.0 - editor.image_left) as f32 * ratio) as i32;
     editor.image_top = anchor.1 - ((anchor.1 - editor.image_top) as f32 * ratio) as i32;
@@ -1953,6 +2064,13 @@ pub(crate) unsafe fn editor_zoom(hwnd: HWND, factor: f32, anchor: (i32, i32)) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
     clamp_image(editor, client);
+    if panning {
+        // 右键拖动平移时滚轮缩放：把平移基准挪到当前光标和新位置上，接着拖不会跳回去
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        ScreenToClient(hwnd, &mut cursor);
+        editor.pan = Some(((cursor.x, cursor.y), (editor.image_left, editor.image_top)));
+    }
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
@@ -2060,7 +2178,8 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
                 draw_line(dc, from, to, width, editor.scale);
                 draw_angle_hint(dc, from, to, editor.scale);
             }
-            Tool::Numbered => draw_numbered(dc, to, editor.next_number, editor.scale),
+            // 序号是点一下放一个，提交时用的是按下点 from；预览也跟着按下的点走，别跟着鼠标跑
+            Tool::Numbered => draw_numbered(dc, from, editor.next_number, editor.scale),
             Tool::Spotlight => draw_spotlight(dc, from, to, editor.scale, editor),
             Tool::Mosaic => {
                 // 实时看到打码效果，外面再套一层选框（坐标就是图片坐标，换算交给 draw_mosaic）
@@ -2199,13 +2318,14 @@ pub unsafe fn preview_png(path: &str) -> bool {
         }
     }
 
-    let toolbar = s(44.0);
-    let hint = s(24.0);
+    // 预览窗口底边 = 标题栏 + 图片 + 底栏；只按工具栏/提示高度算会把图片底部裁掉
+    let title = s(30.0);
+    let strip = s(54.0);
     let client = RECT {
         left: 0,
         top: 0,
         right: width,
-        bottom: height + toolbar + hint,
+        bottom: title + height + strip,
     };
 
     let (dc, dib, bits) = make_dib(client.right, client.bottom);
@@ -2224,20 +2344,22 @@ pub unsafe fn preview_png(path: &str) -> bool {
         base_scale: 1.0,
         zoom: preview_zoom,
         pan: None,
+        pan_source: PAN_NONE,
         shapes: Vec::new(),
         history: Vec::new(),
         future: Vec::new(),
         moving: None,
+        releasing: false,
         next_number: 1,
         beautify: false,
-        title_h: s(30.0),
+        title_h: title,
         title_rect: RECT {
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
         },
-        bottom_strip: s(54.0),
+        bottom_strip: strip,
         probed: false,
         bar: RECT {
             left: 0,
@@ -2249,7 +2371,7 @@ pub unsafe fn preview_png(path: &str) -> bool {
         tool: Tool::Rect,
         scale: preview_zoom,
         image_left: 0,
-        image_top: s(30.0),
+        image_top: title,
         drag_from: None,
         drag_to: None,
         pen_points: Vec::new(),
@@ -2321,6 +2443,65 @@ fn wide_width(dc: HDC, text: &str) -> i32 {
 }
 
 const DT_CALCRECT: u32 = 0x0400;
+
+thread_local! {
+    /// 量文字宽度用的离屏 DC（每线程一个，常驻；别在热路径反复建）
+    static MEASURE_DC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// 文字宽度缓存：key = (文本, ui_scale 百分比)。命中的是图片坐标宽度（scale=1 时）
+    static TEXT_WIDTHS: RefCell<HashMap<(String, i32), i32>> = RefCell::new(HashMap::new());
+}
+
+/// 用真实 GDI 字体量文字在图片坐标下的宽度：和 `draw_shapes` 的 `cached_font(12*scale, 700)`
+/// 同源（`cached_font(12.0)` 在 scale=1 时就是它的显示宽度，DPI 已经乘进去了）。
+/// 缓存避免鼠标移动时每帧重新排版整串文字。
+pub(super) fn measured_text_width(text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let dpi_key = (ui_scale() * 100.0).round() as i32;
+    let key = (text.to_string(), dpi_key);
+    if let Some(width) = TEXT_WIDTHS.with(|cache| cache.borrow().get(&key).copied()) {
+        return width;
+    }
+    let measured = unsafe {
+        let mut dc = MEASURE_DC.with(|cell| cell.get() as HDC);
+        if dc.is_null() {
+            let screen = GetDC(std::ptr::null_mut());
+            dc = CreateCompatibleDC(screen);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            MEASURE_DC.with(|cell| cell.set(dc as isize));
+        }
+        if dc.is_null() {
+            0
+        } else {
+            let font = cached_font(12.0, 700);
+            let old = SelectObject(dc, font as HGDIOBJ);
+            let units = wide(text);
+            let mut size: SIZE = std::mem::zeroed();
+            windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W(
+                dc,
+                units.as_ptr(),
+                units.len().saturating_sub(1) as i32,
+                &mut size,
+            );
+            SelectObject(dc, old);
+            size.cx
+        }
+    };
+    // GDI 异常时退回估算，别让命中/夹取拿到 0
+    let width = if measured > 0 {
+        measured
+    } else {
+        let scale = ui_scale().max(0.5);
+        let natural: f32 = text
+            .chars()
+            .map(|c| if c.is_ascii() { 9.0 } else { 16.0 })
+            .sum();
+        (natural * scale).round() as i32
+    };
+    TEXT_WIDTHS.with(|cache| cache.borrow_mut().insert(key, width));
+    width
+}
 
 /// 小工具：画一条线
 /// 圆角矩形：优先走 GDI+ 抗锯齿（圆角不再有台阶），GDI+ 不可用时退回 GDI
@@ -2485,7 +2666,7 @@ unsafe fn icon_dot(dc: HDC, left: i32, top: i32, right: i32, bottom: i32, color:
 // 找不到才退回下面自绘的那套线条图标。
 
 const PACK_CELL: i32 = 96;
-/// 27 格：工具栏 24 个 + 最小化 / 关闭 / 完成
+/// 27 格：工具栏里 24 个有素材（「移动」没有素材格，走自绘）+ 最小化 / 关闭 / 完成
 const PACK_COUNT: usize = 27;
 
 /// 编进 exe 的那份素材包（仓库根 `icons.png`）。
@@ -2562,7 +2743,8 @@ fn parse_pack(bytes: &[u8]) -> Option<IconPack> {
     Some(IconPack { cells })
 }
 
-/// 动作 → 素材包里的第几格（顺序 = 工具栏顺序 + 窗口栏三个，见 .scratch/pack_extract2.py）
+/// 动作 → 素材包里的第几格（显式编号，相对顺序 = 工具栏顺序 + 窗口栏三个，见 .scratch/pack_extract2.py）。
+/// 「移动」没有素材格（`None`），用自绘图标；导出表要和这个顺序保持一致。
 fn pack_index(action: Action) -> Option<usize> {
     Some(match action {
         Action::Tool(Tool::Rect) => 0,
@@ -3205,10 +3387,18 @@ fn beautify_bitmap(source: &Bitmap) -> Bitmap {
 }
 
 impl Editor {
+    fn snapshot(&self) -> HistoryState {
+        HistoryState {
+            shapes: self.shapes.clone(),
+            next_number: self.next_number,
+        }
+    }
+
     /// 新画的图形入栈，同时把重做栈清掉（和常见编辑器一致）
     fn push_shape(&mut self, shape: Shape) {
-        self.history.push(self.shapes.clone());
+        let before = self.snapshot();
         self.shapes.push(shape);
+        self.history.push(before);
         self.future.clear();
     }
 
@@ -3217,22 +3407,82 @@ impl Editor {
         if index >= self.shapes.len() {
             return;
         }
-        self.history.push(self.shapes.clone());
+        let before = self.snapshot();
         self.shapes.remove(index);
+        self.history.push(before);
         self.future.clear();
     }
 
     /// 拖动结束：真有位移才记一条历史，单击没动不留空撤销
     fn commit_move(&mut self, drag: MoveDrag) {
-        if self.shapes.get(drag.index) == Some(&drag.original) {
+        let Some(current) = self.shapes.get(drag.index) else {
+            return;
+        };
+        if *current == drag.original {
             return;
         }
-        let mut before = self.shapes.clone();
-        if let Some(slot) = before.get_mut(drag.index) {
+        let mut before = self.snapshot();
+        if let Some(slot) = before.shapes.get_mut(drag.index) {
             *slot = drag.original;
         }
         self.history.push(before);
         self.future.clear();
+    }
+
+    /// 结束当前拖动：有位移就落一条历史；丢焦点 / 切工具 / 撤销前都要调用，
+    /// 否则 `moving` 里的索引会指向已经被改过的 shapes。
+    fn finish_move(&mut self) {
+        if let Some(drag) = self.moving.take() {
+            self.commit_move(drag);
+        }
+    }
+
+    /// 鼠标捕获被外部抢走（Alt+Tab / 弹窗）：没等到 WM_LBUTTONUP，把没收笔的
+    /// 移动、平移、绘制、按钮按压全部收掉；正在拖的标注先落定到当前位置。
+    fn abort_interaction(&mut self) {
+        self.finish_move();
+        self.pan = None;
+        self.pan_source = PAN_NONE;
+        self.drag_from = None;
+        self.drag_to = None;
+        self.pen_points.clear();
+        self.pressed = None;
+    }
+
+    fn undo(&mut self) -> bool {
+        self.finish_move();
+        let Some(previous) = self.history.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.future.push(current);
+        self.shapes = previous.shapes;
+        self.next_number = previous.next_number;
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        self.finish_move();
+        let Some(next) = self.future.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.history.push(current);
+        self.shapes = next.shapes;
+        self.next_number = next.next_number;
+        true
+    }
+
+    /// 旋转：把当前图形和历史快照里的坐标一起转，旋转后撤销还能用
+    fn rotate_shapes(&mut self, width: i32, height: i32) {
+        for shape in self.shapes.iter_mut() {
+            *shape = rotate_shape(shape, width, height);
+        }
+        for state in self.history.iter_mut().chain(self.future.iter_mut()) {
+            for shape in state.shapes.iter_mut() {
+                *shape = rotate_shape(shape, width, height);
+            }
+        }
     }
 
     /// 只为了给 composite 传一份 scale=1 的参数
@@ -3243,6 +3493,7 @@ impl Editor {
             history: Vec::new(),
             future: Vec::new(),
             moving: None,
+            releasing: false,
             next_number: self.next_number,
             beautify: self.beautify,
             title_h: self.title_h,
@@ -3254,6 +3505,7 @@ impl Editor {
             base_scale: self.base_scale,
             zoom: self.zoom,
             pan: None,
+            pan_source: PAN_NONE,
             tool: self.tool,
             scale: 1.0,
             image_left: 0,
@@ -3560,7 +3812,9 @@ unsafe fn commit_text(parent: HWND) {
         return;
     };
 
-    let mut buffer = vec![0u16; 512];
+    // 按实际长度取：旧实现固定 512 的缓冲，长文本（>511 个 UTF-16 单元）提交时会被静默截断
+    let capacity = (GetWindowTextLengthW(text_widget.hwnd).max(0) as usize).saturating_add(1);
+    let mut buffer = vec![0u16; capacity.max(1)];
     let length = GetWindowTextW(text_widget.hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
     let value = String::from_utf16_lossy(&buffer[..length.max(0) as usize]);
 
@@ -3582,10 +3836,11 @@ unsafe fn start_text(parent: HWND, at: (i32, i32), box_width: i32) {
     if editor.is_null() {
         return;
     }
-    let editor_ref = &*editor;
-    if editor_ref.text.is_some() {
+    // 先收掉旧的输入框再取引用：commit_text 会改 Editor，不能一边拿着 &Editor 一边让它可变
+    if (*editor).text.is_some() {
         commit_text(parent);
     }
+    let editor_ref = &*editor;
 
     let instance = GetModuleHandleW(std::ptr::null());
     let scale = editor_ref.scale;
@@ -3641,28 +3896,27 @@ unsafe fn editor_command(hwnd: HWND, action: Action) {
         Action::Tool(tool) => {
             commit_text(hwnd);
             let editor = &mut *editor;
+            editor.finish_move();
             // 再点一次同一个工具就取消选中
             editor.tool = if editor.tool == tool { Tool::None } else { tool };
-            editor.moving = None;
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         Action::Undo => {
+            // 输入框里的内容还没入历史：先提交再撤销，避免先撤掉旧标注、之后提交又清掉重做栈
+            commit_text(hwnd);
             let editor = &mut *editor;
-            if let Some(previous) = editor.history.pop() {
-                editor.future.push(editor.shapes.clone());
-                editor.shapes = previous;
-            }
+            editor.undo();
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         Action::Redo => {
+            commit_text(hwnd);
             let editor = &mut *editor;
-            if let Some(next) = editor.future.pop() {
-                editor.history.push(editor.shapes.clone());
-                editor.shapes = next;
-            }
+            editor.redo();
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         Action::Rotate => {
+            // 先收掉文字输入：输入框里的坐标是按旋转前的图算的
+            commit_text(hwnd);
             let editor = &mut *editor;
             rotate_editor(hwnd, editor);
         }
@@ -3779,6 +4033,21 @@ unsafe fn editor_command(hwnd: HWND, action: Action) {
     }
 }
 
+/// 键盘选工具：和工具栏选工具一致，先落定正在拖的标注、清掉未收笔的预览
+unsafe fn select_tool_by_key(hwnd: HWND, tool: Tool) {
+    let editor = editor_state(hwnd);
+    if editor.is_null() {
+        return;
+    }
+    let editor = &mut *editor;
+    editor.finish_move();
+    editor.tool = tool;
+    editor.drag_from = None;
+    editor.drag_to = None;
+    editor.pen_points.clear();
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
 unsafe fn hit_button(editor: &Editor, point: POINT) -> Option<Action> {
     // 不在底栏那一条里就不可能是点按钮：直接放行给画布
     let bar = editor.bar;
@@ -3801,11 +4070,29 @@ unsafe fn hit_button(editor: &Editor, point: POINT) -> Option<Action> {
 /// 不处理 `WM_DPICHANGED` 的话，`s()` 和图片 `scale` 都还是旧屏那份，
 /// 箭头 / 矩形就会重新出现偏移（就是修掉的那个「错位」的另一种触发方式）。
 unsafe fn editor_relayout(hwnd: HWND, suggested: *const RECT) {
-    let editor = editor_state(hwnd);
-    if editor.is_null() {
+    let pointer = editor_state(hwnd);
+    if pointer.is_null() {
         return;
     }
-    let editor = &mut *editor;
+    // 换屏会改 scale/位置/字号基准：先把正在输入的文字按旧布局提交掉
+    commit_text(hwnd);
+    // 换屏后缩放会变：正在拖的标注先落定，旧的平移基准作废，免得下次鼠标移动时跳一下。
+    // 清状态的同时要主动放掉鼠标捕获，否则右键平移的 WM_RBUTTONUP 看到 pan 已空，
+    // 不会再调 ReleaseCapture，捕获就永远留在窗口上了。
+    let had_interaction = {
+        let editor = &mut *pointer;
+        let had = editor.moving.is_some()
+            || editor.pan.is_some()
+            || editor.pressed.is_some()
+            || editor.drag_from.is_some()
+            || !editor.pen_points.is_empty();
+        editor.abort_interaction();
+        had
+    };
+    if had_interaction {
+        release_capture_self(hwnd);
+    }
+    let editor = &mut *pointer;
 
     // 按窗口中心所在的显示器重定缩放
     let mut rect: RECT = std::mem::zeroed();
@@ -3819,35 +4106,45 @@ unsafe fn editor_relayout(hwnd: HWND, suggested: *const RECT) {
     use_scale_at(anchor);
 
     let work = crate::work_area_at(anchor);
-    let max_w = ((work.right - work.left) as f32 * 0.85).max(1.0);
-    let chrome = s(44.0) + s(24.0);
-    let max_h = (((work.bottom - work.top) as f32 * 0.8) as i32 - chrome).max(1) as f32;
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let title = s(30.0);
+    let strip = s(54.0);
+    let chrome = title + strip;
+    let max_w = (work_w as f32 * 0.85).max(1.0);
+    let max_h = ((work_h as f32 * 0.8) as i32 - chrome).max(1);
     let scale = (max_w / editor.base.width as f32)
-        .min(max_h / editor.base.height as f32)
+        .min(max_h as f32 / editor.base.height as f32)
         .min(1.0);
 
-    let image_w = (editor.base.width as f32 * scale) as i32;
-    let image_h = (editor.base.height as f32 * scale) as i32;
-    let _toolbar = s(44.0);
-    let _hint = s(24.0);
-    let client_w = image_w.max(s(240.0));
-    let client_h = image_h.max(s(120.0));
-
-    // 换屏只更新「适配缩放」，用户当前的放大倍数要保留
+    // 换屏只更新「适配缩放」，用户当前的放大倍数要保留；标题栏/底栏尺寸也要按新屏重算，
+    // 否则 s() 变了但 title_h/bottom_strip 还是旧值，命中区和工具栏位置会错位
+    editor.title_h = title;
+    editor.bottom_strip = strip;
     editor.base_scale = scale;
     editor.zoom = editor.zoom.clamp(0.2, 6.0);
     editor.scale = scale * editor.zoom;
-    editor.image_left = (client_w - image_w) / 2;
-    editor.image_top = 0;
-    let mut client: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut client);
-    clamp_image(editor, client);
 
-    let (x, y) = if suggested.is_null() {
+    // 窗口尺寸要按「保留 zoom 后的实际显示尺寸」算：只看 fit 尺寸的话，放大状态下切屏
+    // 窗口会被缩回 fit 大小，图片只剩左上角一块能看
+    let image_w = (editor.base.width as f32 * editor.scale).round() as i32;
+    let image_h = (editor.base.height as f32 * editor.scale).round() as i32;
+    let win_max_w = (work_w - s(24.0)).max(s(320.0));
+    let win_max_h = (work_h - s(48.0)).max(s(240.0));
+    let mut client_w = preferred_client_width(image_w).min(win_max_w);
+    client_w = client_w.max(s(240.0));
+    let mut client_h = (title + image_h + strip).max(s(120.0));
+    if client_h > win_max_h {
+        client_h = win_max_h;
+    }
+
+    let (mut x, mut y) = if suggested.is_null() {
         (rect.left, rect.top)
     } else {
         ((*suggested).left, (*suggested).top)
     };
+    x = x.clamp(work.left, (work.right - client_w).max(work.left));
+    y = y.clamp(work.top, (work.bottom - client_h).max(work.top));
     // 背缓冲尺寸变了会自己重建；这里只管窗口尺寸和坐标
     SetWindowPos(
         hwnd,
@@ -3858,6 +4155,11 @@ unsafe fn editor_relayout(hwnd: HWND, suggested: *const RECT) {
         client_h,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    editor.image_left = (client.right - image_w) / 2;
+    editor.image_top = title;
+    clamp_image(editor, client);
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
@@ -3899,14 +4201,14 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_NCHITTEST => {
-            // 无边框窗口：工具栏空白处按住能拖窗口，按钮还是要能点
-            let mut point = POINT {
-                x: (lparam as i32) & 0xFFFF,
-                y: ((lparam as i32) >> 16) & 0xFFFF,
-            };
+            // 无边框窗口：顶部窗口栏按住能拖窗口，按钮还是要能点
+            let (x, y) = lparam_point(lparam);
+            let mut point = POINT { x, y };
             ScreenToClient(hwnd, &mut point);
             let editor = editor_state(hwnd);
-            if !editor.is_null() && point.y < s(44.0) {
+            // 拖动区域只到标题栏底(editor.title_h)；之前写死 s(44) 会吃掉图片顶部 14px，
+            // 贴顶的标注点不中、拖不动
+            if !editor.is_null() && point.y < (*editor).title_h {
                 for (rect, _) in &(*editor).buttons {
                     if point.x >= rect.left
                         && point.x <= rect.right
@@ -3938,18 +4240,47 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         let mut point = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut point);
                         ScreenToClient(hwnd, &mut point);
-                        if editor.scale.abs() > 1e-4 && hit_button(editor, point).is_none() {
-                            let ix = ((point.x - editor.image_left) as f32 / editor.scale) as i32;
-                            let iy = ((point.y - editor.image_top) as f32 / editor.scale) as i32;
-                            if shape_at(editor, (ix, iy)).is_some() {
-                                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL));
-                                return 1;
+                        let mut client: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut client);
+                        let view_bottom =
+                            (client.bottom - editor.bottom_strip).max(editor.title_h);
+                        if point.y >= editor.title_h
+                            && point.y < view_bottom
+                            && hit_button(editor, point).is_none()
+                        {
+                            if let Some(at) = client_to_image_checked(
+                                (point.x, point.y),
+                                editor.image_left,
+                                editor.image_top,
+                                editor.scale,
+                                editor.base.width,
+                                editor.base.height,
+                            ) {
+                                if shape_at(editor, at).is_some() {
+                                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL));
+                                    return 1;
+                                }
                             }
                         }
                     }
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            // 被别的窗口/系统抢走鼠标捕获（Alt+Tab、弹窗）时不会收到 WM_LBUTTONUP：
+            // 这里把未收笔的移动、平移、绘制、按钮按压都收尾，否则鼠标随便动就会继续拖标注、
+            // 继续画预览，或者按钮一直亮着。自己 ReleaseCapture 的情况由标记放行，让调用方收尾。
+            let editor = editor_state(hwnd);
+            if !editor.is_null() {
+                let editor = &mut *editor;
+                if editor.releasing {
+                    return 0;
+                }
+                editor.abort_interaction();
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
         }
         WM_CTLCOLOREDIT => {
             // 文字输入框：浅蓝底 + 深色字，图片上是白的也能看出输入框在哪
@@ -3965,34 +4296,53 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             if editor.is_null() {
                 return 0;
             }
+            // 文字输入框开着时先提交：右键平移会移动图片，EDIT 子窗可不会跟着走
+            commit_text(hwnd);
             let editor = &mut *editor;
-            let point = POINT {
-                x: (lparam as i32) & 0xFFFF,
-                y: ((lparam as i32) >> 16) & 0xFFFF,
-            };
+            // 左键正在拖标注 / 画图形 / 按工具按钮时，别再用右键插入一次平移：
+            // 两个状态并存会让 WM_LBUTTONUP 先走 pan 分支，把 moving/pressed 留在原地。
+            if editor.moving.is_some()
+                || editor.pan.is_some()
+                || editor.pressed.is_some()
+                || editor.drag_from.is_some()
+                || !editor.pen_points.is_empty()
+            {
+                return 0;
+            }
+            let (x, y) = lparam_point(lparam);
+            let point = POINT { x, y };
             editor.pan = Some(((point.x, point.y), (editor.image_left, editor.image_top)));
+            editor.pan_source = if msg == WM_RBUTTONDOWN {
+                PAN_RIGHT
+            } else {
+                PAN_MIDDLE
+            };
             SetCapture(hwnd);
             crate::ui::set_hand_cursor();
             0
         }
-        WM_RBUTTONUP | WM_MBUTTONUP => {
-            let editor = editor_state(hwnd);
-            if !editor.is_null() {
-                (*editor).pan = None;
-                ReleaseCapture();
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
+        WM_RBUTTONUP => {
+            end_pan(hwnd, PAN_RIGHT);
+            0
+        }
+        WM_MBUTTONUP => {
+            end_pan(hwnd, PAN_MIDDLE);
             0
         }
         WM_LBUTTONDOWN => {
-            let mut point = POINT {
-                x: (lparam as i32) & 0xFFFF,
-                y: ((lparam as i32) >> 16) & 0xFFFF,
-            };
+            let (x, y) = lparam_point(lparam);
+            let mut point = POINT { x, y };
             let editor = editor_state(hwnd);
             if editor.is_null() {
                 return 0;
             }
+            // 右键/中键正在平移时忽略左键，避免 left 收笔时先清 pan 把 moving/pressed 落单
+            if (*editor).pan.is_some() {
+                return 0;
+            }
+            // 文字输入框开着时先提交：点工具栏（旋转/撤销等）、拖标题栏、点画布都先收掉输入框，
+            // 否则旋转/缩放/重排后 TextEdit.at 还是旧坐标，之后提交会落到错误位置
+            commit_text(hwnd);
 
             // 先看是不是点在按钮上（窗口栏右上角那三个），再考虑拖窗口
             if let Some(action) = hit_button(&*editor, point) {
@@ -4005,14 +4355,27 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             if point.y < (*editor).title_h {
                 // 顶部窗口栏空白处：直接交给系统拖动
-                ReleaseCapture();
+                release_capture_self(hwnd);
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
                 return 0;
             }
-
-            commit_text(hwnd);
+            // 工具栏带子里的空白（按钮之间、两侧）不是画布，别把点击灌给画布
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let view_bottom = (client.bottom - (*editor).bottom_strip).max((*editor).title_h);
+            if point.y >= view_bottom {
+                return 0;
+            }
 
             let editor = &mut *editor;
+            let raw = client_to_image_checked(
+                (point.x, point.y),
+                editor.image_left,
+                editor.image_top,
+                editor.scale,
+                editor.base.width,
+                editor.base.height,
+            );
             // 边缘外一点点也要能起笔（用户按在图片边上是很常见的），夹到边界里就行
             let ix = (((point.x - editor.image_left) as f32 / editor.scale) as i32)
                 .clamp(0, editor.base.width);
@@ -4036,15 +4399,17 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let _ = &mut point;
             match editor.tool {
                 Tool::None | Tool::Move => {
-                    if let Some(index) = shape_at(editor, (ix, iy)) {
+                    let hit = raw.and_then(|at| shape_at(editor, at).map(|index| (index, at)));
+                    if let Some((index, origin)) = hit {
                         editor.moving = Some(MoveDrag {
                             index,
-                            origin: (ix, iy),
+                            origin,
                             original: editor.shapes[index].clone(),
                         });
                     } else {
                         // 点在空白处：平移（放大之后用它看别处）
                         editor.pan = Some(((point.x, point.y), (editor.image_left, editor.image_top)));
+                        editor.pan_source = PAN_LEFT;
                     }
                     SetCapture(hwnd);
                 }
@@ -4056,6 +4421,15 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 }
                 Tool::Pen | Tool::Marker => {
                     editor.pen_points = vec![(ix, iy)];
+                    SetCapture(hwnd);
+                }
+                Tool::Numbered | Tool::Eraser => {
+                    // 点图片外的留白不算：否则夹到边缘会误删贴边标注、或在边角放序号
+                    let Some(at) = raw else {
+                        return 0;
+                    };
+                    editor.drag_from = Some(at);
+                    editor.drag_to = Some(at);
                     SetCapture(hwnd);
                 }
                 _ => {
@@ -4071,14 +4445,8 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             // 滚轮 = 缩放（向上放大），锚点就是鼠标所在位置
             let delta = ((wparam >> 16) as i16) as i32;
             if delta != 0 {
-                let screen = POINT {
-                    x: (lparam as i32) & 0xFFFF,
-                    y: ((lparam as i32) >> 16) & 0xFFFF,
-                };
-                let mut client = POINT {
-                    x: screen.x,
-                    y: screen.y,
-                };
+                let (sx, sy) = lparam_point(lparam);
+                let mut client = POINT { x: sx, y: sy };
                 ScreenToClient(hwnd, &mut client);
                 let factor = if delta > 0 { 1.25 } else { 1.0 / 1.25 };
                 editor_zoom(hwnd, factor, (client.x, client.y));
@@ -4092,10 +4460,8 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             let editor = &mut *editor;
             // 工具栏图标没有文字，hover 时要在上方弹小标签：这里维护 hover 状态
-            let cursor_point = POINT {
-                x: (lparam as i32) & 0xFFFF,
-                y: ((lparam as i32) >> 16) & 0xFFFF,
-            };
+            let (cx, cy) = lparam_point(lparam);
+            let cursor_point = POINT { x: cx, y: cy };
             let hover = hit_button(editor, cursor_point);
             if editor.hover != hover {
                 editor.hover = hover;
@@ -4110,9 +4476,19 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             };
             TrackMouseEvent(&mut track);
 
-            let ix = (((lparam as i32) & 0xFFFF) - editor.image_left) as f32 / editor.scale;
-            let iy = ((((lparam as i32) >> 16) & 0xFFFF) - editor.image_top) as f32 / editor.scale;
-            let point = (ix as i32, iy as i32);
+            let ix = (cursor_point.x - editor.image_left) as f32 / editor.scale;
+            let iy = (cursor_point.y - editor.image_top) as f32 / editor.scale;
+            let raw_point = (ix as i32, iy as i32);
+            let width = editor.base.width;
+            let height = editor.base.height;
+            let scale = editor.scale;
+            // 绘制/文字/OCR 的坐标夹在图片范围内：拖出左/上边界不能产生负坐标，
+            // 否则文字输入框会跑到窗口外，OCR 的 crop 也会取错区域。移动标注用原始坐标，
+            // 由 clamp_shape_delta 单独把标注夹在图片里。
+            let point = (
+                raw_point.0.clamp(0, width.max(0)),
+                raw_point.1.clamp(0, height.max(0)),
+            );
 
             if let Some(((start_x, start_y), (left, top))) = editor.pan {
                 let mut client: RECT = std::mem::zeroed();
@@ -4127,14 +4503,13 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
 
             if let Some(moving) = editor.moving.as_ref() {
-                let width = editor.base.width;
-                let height = editor.base.height;
                 let (dx, dy) = clamp_shape_delta(
                     &moving.original,
-                    point.0 - moving.origin.0,
-                    point.1 - moving.origin.1,
+                    raw_point.0 - moving.origin.0,
+                    raw_point.1 - moving.origin.1,
                     width,
                     height,
+                    scale,
                 );
                 let moved = translate_shape(&moving.original, dx, dy);
                 if let Some(slot) = editor.shapes.get_mut(moving.index) {
@@ -4168,31 +4543,36 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
             let editor = editor_state(hwnd);
             if editor.is_null() {
+                release_capture_self(hwnd);
                 return 0;
             }
+            // 右键/中键平移时左键按下已被忽略，这里左键抬起也别结束它的平移
+            let pan_source = (*editor).pan_source;
+            if (*editor).pan.is_some() && pan_source != PAN_LEFT {
+                return 0;
+            }
+            release_capture_self(hwnd);
             let editor = &mut *editor;
 
-            if editor.pan.take().is_some() {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-                return 0;
+            let had_pan = editor.pan.take().is_some();
+            if had_pan {
+                editor.pan_source = PAN_NONE;
             }
-
-            if let Some(drag) = editor.moving.take() {
-                editor.commit_move(drag);
+            let had_move = editor.moving.is_some();
+            if had_move {
+                editor.finish_move();
+            }
+            if had_pan || had_move {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
 
             // 按钮：松开时还停在同一个按钮上才算点击
             if let Some(action) = editor.pressed.take() {
-                let mut point = POINT {
-                    x: (lparam as i32) & 0xFFFF,
-                    y: ((lparam as i32) >> 16) & 0xFFFF,
-                };
-                let _ = &mut point;
+                let (x, y) = lparam_point(lparam);
+                let point = POINT { x, y };
                 let same = hit_button(editor, point) == Some(action);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 if same {
@@ -4207,8 +4587,9 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     match editor.tool {
                         Tool::Numbered => {
                             let n = editor.next_number;
-                            editor.next_number += 1;
+                            // 先压栈（快照里 next_number 还是 n），再递增：撤销后下一个序号不会跳号
                             editor.push_shape(Shape::Numbered { at, n });
+                            editor.next_number += 1;
                         }
                         Tool::Eraser => {
                             if let Some(index) = shape_at(editor, at) {
@@ -4344,36 +4725,36 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 if !ctrl && !alt {
                     let shift = GetKeyState(0x10) < 0;
                     if let Some(tool) = tool_for_letter(wparam as u32, shift) {
-                        let editor = editor_state(hwnd);
-                        if !editor.is_null() {
-                            (*editor).tool = tool;
-                            (*editor).drag_from = None;
-                            (*editor).drag_to = None;
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
-                            return 0;
-                        }
+                        select_tool_by_key(hwnd, tool);
+                        return 0;
                     }
                 }
             }
             match wparam as u32 {
-                // + / = 放大，- 缩小，0 回到适配大小（锚点取窗口中心）
+                // 工具提示里写了、但之前一直没接的快捷键：Ctrl+R 旋转、Ctrl+Shift+O/T 选 OCR/翻译
+                0x52 if GetKeyState(0x11) < 0 => {
+                    editor_command(hwnd, Action::Rotate);
+                }
+                0x4F if GetKeyState(0x11) < 0 && GetKeyState(0x10) < 0 => {
+                    select_tool_by_key(hwnd, Tool::Ocr);
+                }
+                0x54
+                    if GetKeyState(0x11) < 0
+                        && GetKeyState(0x10) < 0
+                        && translate_enabled() =>
+                {
+                    select_tool_by_key(hwnd, Tool::Translate);
+                }
+                // + / = 放大，- 缩小，0 回到适配大小（锚点取图片可视区中心）
                 0xBB | 0x6B | 0x6A => {
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut client);
-                    editor_zoom(
-                        hwnd,
-                        1.25,
-                        (client.right / 2, editor_view_height(client) / 2),
-                    );
+                    editor_zoom(hwnd, 1.25, editor_zoom_anchor(hwnd, client));
                 }
                 0xBD | 0x6D => {
                     let mut client: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut client);
-                    editor_zoom(
-                        hwnd,
-                        1.0 / 1.25,
-                        (client.right / 2, editor_view_height(client) / 2),
-                    );
+                    editor_zoom(hwnd, 1.0 / 1.25, editor_zoom_anchor(hwnd, client));
                 }
                 0x30 if GetKeyState(0x11) < 0 => {
                     // Ctrl+0：回到 1 倍
@@ -4508,8 +4889,10 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
     use_scale_at(cursor);
     let work = crate::work_area_at(cursor);
     let max_w = ((work.right - work.left) as f32 * 0.85) as i32;
-    // 底部一条工具栏 + 底部提示也要占高度，算缩放时先扣掉，否则窗口比屏幕高、底部会被裁掉
-    let chrome = s(44.0) + s(24.0);
+    // 顶部标题栏 + 底部工具栏带子都要占高度，算缩放时先扣掉，否则窗口比屏幕高、底部会被裁掉
+    let title = s(30.0);
+    let strip = s(54.0);
+    let chrome = title + strip;
     let work_w = work.right - work.left;
     let work_h = work.bottom - work.top;
     let max_h = (work_h as f32 * 0.8) as i32 - chrome;
@@ -4518,13 +4901,10 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
         .min(max_h as f32 / bitmap.height as f32)
         .min(1.0);
 
-    let toolbar = s(44.0);
-    let hint = s(24.0);
-
     // 原位摆放装不下（比如整窗最大化，底下没地方放工具栏）就缩一点，
-    // 保证「整张图 + 底部工具栏 + 提示」都在屏幕里 —— 宁可稍微缩小，也不能把图裁掉
+    // 保证「标题栏 + 整张图 + 底栏」都在屏幕里 —— 宁可稍微缩小，也不能把图裁掉
     let fits_in_place = |scale: f32| {
-        let height = (bitmap.height as f32 * scale) as i32 + toolbar + hint;
+        let height = (bitmap.height as f32 * scale) as i32 + chrome;
         rect.1 >= work.top && rect.1 + height <= work.bottom
     };
     if !fits_in_place(scale) {
@@ -4536,10 +4916,7 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
     let image_w = (bitmap.width as f32 * scale) as i32;
     let image_h = (bitmap.height as f32 * scale) as i32;
 
-    // 图片上方留一条带子放工具栏；这条带子会被窗口区域裁掉，看起来是透明的
-    let strip = s(54.0);
-    let title = s(30.0);
-    let client_w = image_w.max(toolbar_width()).max(s(240.0));
+    let client_w = preferred_client_width(image_w);
     let client_h = (title + image_h + strip).max(s(120.0));
 
     let image_left = (client_w - image_w) / 2;
@@ -4547,9 +4924,10 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
     let mut window_x = rect.0 - image_left;
     let mut window_y = rect.1;
     if !fits_in_place(scale) {
-        // 原位放不下：整窗居中，图片完整显示（不裁切）
+        // 原位放不下：整窗居中，图片完整显示（不裁切）。image_top 仍要留出标题栏，
+        // 否则标题栏会盖住图片顶部 30px、底部反而空出一条
         window_y = work.top + ((work_h - client_h) / 2).max(0);
-        image_top = 0;
+        image_top = title;
     } else if window_y < work.top {
         window_y = work.top;
     }
@@ -4571,7 +4949,7 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
         base: bitmap,
         screen: rect,
         base_scale: scale,
-        title_h: s(30.0),
+        title_h: title,
         bottom_strip: strip,
         scale,
         image_left,
@@ -4668,6 +5046,138 @@ mod editor_history_tests {
         };
         editor.commit_move(drag);
         assert_eq!(editor.history.len(), 1, "没位移不该多一条撤销");
+    }
+
+    #[test]
+    fn undo_and_redo_restore_moves_and_removals() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (40, 40)));
+        let drag = MoveDrag {
+            index: 0,
+            origin: (10, 10),
+            original: editor.shapes[0].clone(),
+        };
+        editor.shapes[0] = translate_shape(&editor.shapes[0], 20, 15);
+        editor.commit_move(drag);
+        assert_eq!(shape_bounds(&editor.shapes[0]), (30, 25, 60, 55));
+
+        assert!(editor.undo());
+        assert_eq!(shape_bounds(&editor.shapes[0]), (10, 10, 40, 40), "撤销应回到移动前");
+        assert!(editor.redo());
+        assert_eq!(shape_bounds(&editor.shapes[0]), (30, 25, 60, 55));
+        assert!(editor.undo());
+        assert_eq!(shape_bounds(&editor.shapes[0]), (10, 10, 40, 40));
+        // 再撤销一步会把新增的标注也去掉
+        assert!(editor.undo());
+        assert!(editor.shapes.is_empty());
+    }
+
+    #[test]
+    fn undo_restores_number_sequence() {
+        let mut editor = Editor::default();
+        let n = editor.next_number;
+        editor.push_shape(Shape::Numbered { at: (5, 5), n });
+        editor.next_number += 1;
+        assert_eq!(editor.next_number, 2, "递增应在压栈之后");
+
+        assert!(editor.undo());
+        assert_eq!(editor.next_number, 1, "撤销序号标注后下一个序号还是 1");
+        assert!(editor.redo());
+        assert_eq!(editor.shapes.len(), 1);
+        assert_eq!(editor.next_number, 2);
+    }
+
+    #[test]
+    fn undo_while_moving_reverts_the_drag() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (40, 40)));
+        editor.moving = Some(MoveDrag {
+            index: 0,
+            origin: (10, 10),
+            original: editor.shapes[0].clone(),
+        });
+        editor.shapes[0] = translate_shape(&editor.shapes[0], 25, 25);
+        assert!(editor.undo(), "拖到一半按撤销也要能落定并回退");
+        assert_eq!(shape_bounds(&editor.shapes[0]), (10, 10, 40, 40));
+        assert!(editor.moving.is_none());
+    }
+
+    #[test]
+    fn stale_move_index_is_ignored() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (40, 40)));
+        editor.commit_move(MoveDrag {
+            index: 99,
+            origin: (0, 0),
+            original: rect((10, 10), (40, 40)),
+        });
+        assert_eq!(editor.history.len(), 1, "失效索引不能凭空多一条历史");
+    }
+
+    #[test]
+    fn rotate_keeps_history_usable_with_rotated_coords() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (30, 20)));
+        editor.push_shape(rect((50, 50), (70, 60)));
+        editor.rotate_shapes(100, 100);
+        // 旋转后当前标注坐标已转：第一块 (10,10)-(30,20) → (79,10)-(89,30)
+        assert_eq!(shape_bounds(&editor.shapes[0]), (79, 10, 89, 30));
+        assert!(editor.undo(), "旋转后仍能撤销上一笔");
+        assert_eq!(editor.shapes.len(), 1);
+        assert_eq!(
+            shape_bounds(&editor.shapes[0]),
+            (79, 10, 89, 30),
+            "恢复出来的历史快照也要是旋转后的坐标"
+        );
+        // 撤销前那次旋转也把 future 里的快照转了：重做回来的是旋转后的坐标
+        assert!(editor.redo());
+        assert_eq!(editor.shapes.len(), 2);
+        assert_eq!(shape_bounds(&editor.shapes[1]), (39, 50, 49, 70));
+    }
+
+    #[test]
+    fn capture_loss_finishes_move_and_clears_pending_input() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (40, 40)));
+        editor.moving = Some(MoveDrag {
+            index: 0,
+            origin: (10, 10),
+            original: editor.shapes[0].clone(),
+        });
+        editor.shapes[0] = translate_shape(&editor.shapes[0], 12, 8);
+        editor.pan = Some(((1, 2), (0, 0)));
+        editor.pan_source = PAN_RIGHT;
+        editor.drag_from = Some((5, 5));
+        editor.drag_to = Some((6, 6));
+        editor.pen_points = vec![(1, 1), (2, 2)];
+        editor.pressed = Some(Action::Undo);
+
+        editor.abort_interaction();
+
+        // 已经拖出去的位置要保住，并留下一条撤销
+        assert_eq!(shape_bounds(&editor.shapes[0]), (22, 18, 52, 48));
+        assert_eq!(editor.history.len(), 2);
+        assert!(editor.moving.is_none());
+        assert!(editor.pan.is_none() && editor.pan_source == PAN_NONE);
+        assert!(editor.drag_from.is_none() && editor.drag_to.is_none());
+        assert!(editor.pen_points.is_empty());
+        assert!(editor.pressed.is_none());
+    }
+
+    #[test]
+    fn undo_redo_restores_removed_shape() {
+        let mut editor = Editor::default();
+        editor.push_shape(rect((10, 10), (30, 20)));
+        editor.push_shape(rect((40, 40), (60, 50)));
+        editor.remove_shape(0);
+        assert_eq!(editor.shapes.len(), 1);
+        assert_eq!(shape_bounds(&editor.shapes[0]), (40, 40, 60, 50));
+        assert!(editor.undo(), "删除后撤销要能把标注找回来");
+        assert_eq!(editor.shapes.len(), 2);
+        assert_eq!(shape_bounds(&editor.shapes[0]), (10, 10, 30, 20));
+        assert!(editor.redo());
+        assert_eq!(editor.shapes.len(), 1);
+        assert_eq!(shape_bounds(&editor.shapes[0]), (40, 40, 60, 50));
     }
 }
 
@@ -4791,6 +5301,87 @@ mod editor_geometry_tests {
         // 分隔线数量变了宽度也要变（防止再出现「写死 26 个」的旧问题）
         let groups = TOOLBAR_ITEMS.iter().filter(|(_, sep)| *sep).count() as i32;
         assert!(groups > 0, "工具栏应该至少有一处分组");
+    }
+
+    #[test]
+    fn visible_height_excludes_title_and_toolbar() {
+        let mut editor = Editor::default();
+        editor.title_h = 30;
+        editor.bottom_strip = 54;
+        let client = rect(0, 0, 400, 300);
+        assert_eq!(editor_visible_height(&editor, client), 216);
+        // 窗口特别矮时不能算出负数
+        assert_eq!(editor_visible_height(&editor, rect(0, 0, 400, 40)), 0);
+    }
+
+    #[test]
+    fn fit_scale_keeps_rotated_image_inside_visible_area() {
+        // 1920x1080 转成 1080x1920 后，可视区只有 1357x818：高度必须塞得下
+        let scale = fit_scale(1080, 1920, 1357, 818);
+        assert!((1920.0 * scale - 818.0).abs() < 0.5, "旋转后高度要贴合可视区");
+        assert!(1080.0 * scale <= 1357.0);
+        // 小图可以放大，但有上限；非法尺寸不 panic
+        assert_eq!(fit_scale(100, 100, 1000, 1000), 4.0);
+        assert_eq!(fit_scale(0, 100, 100, 100), 1.0);
+        // 超长滚动截图旋转后（40000x2400）适配比例本来会小于 0.05，不能被下限抬到超宽
+        let long = fit_scale(40000, 2400, 1632, 748);
+        assert!(long < 0.05, "长图适配比例应小于 0.05，实得 {long}");
+        assert!(40000.0 * long <= 1632.5, "旋转后不能超出工作区宽度");
+    }
+
+    #[test]
+    fn rotate_refit_resets_zoom_basis_and_fits_work_area() {
+        let mut editor = Editor::default();
+        // 横向 1920x1080 转成竖向 1080x1920
+        editor.base = Bitmap {
+            width: 1080,
+            height: 1920,
+            pixels: Vec::new(),
+        };
+        editor.title_h = 30;
+        editor.bottom_strip = 54;
+        editor.base_scale = 0.9;
+        editor.zoom = 3.0;
+        editor.scale = 2.7;
+        let client = rect(0, 0, 1357, 902);
+        refit_after_rotate(&mut editor, client, 1920, 1040);
+        assert_eq!(editor.zoom, 1.0, "旋转后缩放倍率回到适配");
+        assert!((editor.base_scale - editor.scale).abs() < 1e-6, "缩放基准要同步");
+        // 工作区 1920x1040：可视高 = 0.8*1040 - 30 - 54 = 748
+        assert!(
+            1920.0 * editor.scale <= 748.5,
+            "旋转后整张图高必须塞进工作区可视区，实得 {}",
+            1920.0 * editor.scale
+        );
+        assert!(editor.image_top >= editor.title_h);
+
+        // 小图 800x400 转成 400x800：旧逻辑按旧窗口高 400 会缩到 0.5，现在应按工作区保持接近 1:1
+        let mut small = Editor::default();
+        small.base = Bitmap {
+            width: 400,
+            height: 800,
+            pixels: Vec::new(),
+        };
+        small.title_h = 30;
+        small.bottom_strip = 54;
+        refit_after_rotate(&mut small, rect(0, 0, 849, 484), 1920, 1040);
+        assert!(
+            small.scale > 0.9,
+            "小图旋转后不该被旧窗口高度缩成一半，实得 {}",
+            small.scale
+        );
+        assert!(800.0 * small.scale <= 748.5);
+    }
+
+    #[test]
+    fn lparam_point_sign_extends_negative_coordinates() {
+        let pack = |x: i16, y: i16| -> LPARAM {
+            (((y as u16 as usize) << 16) | (x as u16 as usize)) as isize
+        };
+        assert_eq!(lparam_point(pack(10, 20)), (10, 20));
+        assert_eq!(lparam_point(pack(-10, -20)), (-10, -20));
+        assert_eq!(lparam_point(pack(-1, 32767)), (-1, 32767));
+        assert_eq!(lparam_point(pack(0, -32768)), (0, -32768));
     }
 
     #[test]

@@ -186,9 +186,9 @@ pub(super) fn shortcut_of(action: Action) -> &'static str {
         Action::Copy => "Ctrl+C",
         Action::Save => "Ctrl+S",
         Action::Rotate => "Ctrl+R",
-        Action::Done => "Enter",
         Action::Close => "Esc",
-        Action::Minimize => "-",
+        // Enter 实际是「复制」（见 README），不是 Done；"-" 是缩小，不是最小化：
+        // 这两个键不再挂到按钮提示上，免得写了快捷键却按不出来/按错功能
         _ => "",
     }
 }
