@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "netspeed-app"
-version = "0.1.144"
+version = "0.1.145"
 dependencies = [
  "image",
  "netspeed-core",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "netspeed-core"
-version = "0.1.144"
+version = "0.1.145"
 dependencies = [
  "rusqlite",
  "ruzstd",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "netspeed-viewer"
-version = "0.1.144"
+version = "0.1.145"
 dependencies = [
  "image",
  "windows-sys",
