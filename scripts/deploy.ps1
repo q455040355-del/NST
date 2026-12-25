@@ -1,4 +1,5 @@
-﻿# 构建 + 部署：cargo build --release -> 停掉正在跑的面板 -> 备份旧 exe -> 覆盖 -> 重启
+﻿# 构建 + 部署：cargo build --release -> 停掉正在跑的面板 -> 备份旧 exe -> 覆盖
+# （面板 + 看图器 netspeed-view.exe） -> 重启面板
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1
 #   powershell -File scripts\deploy.ps1 -Deploy "D:\Other\NST" -NoRestart
@@ -18,10 +19,43 @@ if (-not $Repo) { $Repo = Split-Path -Parent $PSScriptRoot }
 $source = Join-Path $Repo "target\release\netspeed.exe"
 $target = Join-Path $Deploy "netspeed.exe"
 $backup = Join-Path $env:TEMP "netspeed-before-deploy.exe"
+$viewerSource = Join-Path $Repo "target\release\netspeed-view.exe"
+$viewerTarget = Join-Path $Deploy "netspeed-view.exe"
+$viewerBackup = Join-Path $env:TEMP "netspeed-view-before-deploy.exe"
 
 if (-not (Test-Path $Deploy)) { throw "deploy dir not found: $Deploy" }
 
 # 1) 先记下谁在跑：跑的是部署那份才在部署完拉起来（dev 跑 target 的那份就不管了）
+# 看图器也先停（和 netspeed 一样全停）：既可能锁住部署目录那份，
+# 也可能锁住 target\release 里正在运行的开发版，导致后面 cargo build 写不进去；
+# 必须在停面板之前处理，别等面板已停、主程序已覆盖后才发现
+# 这里不能先判断 $viewerSource 是否存在：干净构建前 target\release 里还没有它，
+# 但正在运行的开发版仍可能锁住稍后的构建输出，所以无条件检查并停止
+$runningViewers = @(Get-Process netspeed-view -ErrorAction SilentlyContinue)
+if ($runningViewers.Count -gt 0) {
+    $stoppedViewers = @()
+    foreach ($viewerProcess in $runningViewers) {
+        try {
+            Stop-Process -Id $viewerProcess.Id -Force -ErrorAction Stop
+            $stoppedViewers += $viewerProcess.Id
+        } catch {
+            Write-Output ("  skip viewer pid " + $viewerProcess.Id + ": " + $_.Exception.Message)
+        }
+    }
+    $viewerDeadline = (Get-Date).AddSeconds(5)
+    while (@(Get-Process netspeed-view -ErrorAction SilentlyContinue).Count -gt 0 -and (Get-Date) -lt $viewerDeadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    $leftViewers = @(Get-Process netspeed-view -ErrorAction SilentlyContinue)
+    if ($leftViewers.Count -gt 0) {
+        $leftViewerIds = ($leftViewers | ForEach-Object { $_.Id }) -join ","
+        throw "还有 netspeed-view 进程没退出：$leftViewerIds，关掉看图窗口后再试"
+    }
+    if ($stoppedViewers.Count -gt 0) {
+        Write-Output ("stopped viewer: " + ($stoppedViewers -join ","))
+    }
+}
+
 $running = @(Get-Process netspeed -ErrorAction SilentlyContinue)
 $restart = $false
 foreach ($process in $running) {
@@ -70,6 +104,23 @@ if (-not (Test-Path $source)) { throw "build output missing: $source" }
 if (Test-Path $target) { Copy-Item $target $backup -Force }
 Copy-Item $source $target -Force
 
+# 看图器也要跟着更新：以前只覆盖 netspeed.exe，本机日常那份的 netspeed-view.exe
+# 会一直停在旧版本（看图闪烁、路径匹配等修复全带不过去）
+$deployedViewer = $false
+if (Test-Path $viewerSource) {
+    if (Test-Path $viewerTarget) { Copy-Item $viewerTarget $viewerBackup -Force }
+    Copy-Item $viewerSource $viewerTarget -Force
+    $viewerExpected = (Get-FileHash $viewerSource -Algorithm MD5).Hash
+    $viewerActual = (Get-FileHash $viewerTarget -Algorithm MD5).Hash
+    if ($viewerExpected -ne $viewerActual) {
+        if (Test-Path $viewerBackup) { Copy-Item $viewerBackup $viewerTarget -Force }
+        throw "viewer copy mismatch ($viewerExpected != $viewerActual), restored backup"
+    }
+    $deployedViewer = $true
+} else {
+    Write-Warning "未找到 $viewerSource，跳过看图器部署"
+}
+
 # 图标素材包跟着一起部署（程序会从 exe 同目录读 icons.png）
 $iconsSource = Join-Path (Split-Path -Parent $PSScriptRoot) "icons.png"
 if (Test-Path $iconsSource) {
@@ -98,3 +149,7 @@ if (-not (Test-Path (Join-Path $Deploy "models"))) {
 
 Write-Output "deployed $target ($actual)"
 Write-Output "backup   $backup"
+if ($deployedViewer) {
+    Write-Output "deployed $viewerTarget ($viewerActual)"
+    Write-Output "backup   $viewerBackup"
+}

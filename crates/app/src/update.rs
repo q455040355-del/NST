@@ -322,27 +322,16 @@ fn replace_and_restart(bytes: &[u8], viewer: Option<&[u8]>) -> Result<(), String
     std::fs::write(&fresh, bytes).map_err(|error| error.to_string())?;
 
     // 看图器是同一个目录里的独立 exe：先写成 -new，批处理里一起换
-    let mut viewer_line = String::new();
+    let mut viewer_ready = false;
     if let Some(viewer_bytes) = viewer {
         let fresh_viewer = dir.join("netspeed-view-new.exe");
         if std::fs::write(&fresh_viewer, viewer_bytes).is_ok() {
-            viewer_line.push_str("move /y \"netspeed-view-new.exe\" \"netspeed-view.exe\" > nul 2>&1\r\n");
+            viewer_ready = true;
         }
     }
 
     let bat = dir.join("update.bat");
-    let script = format!(
-        "@echo off\r\n\
-         cd /d \"%~dp0\"\r\n\
-         :retry\r\n\
-         move /y \"netspeed-new.exe\" \"netspeed.exe\" > nul 2>&1\r\n\
-         {viewer_line}\
-         if not exist \"netspeed-new.exe\" goto done\r\n\
-         timeout /t 1 /nobreak > nul\r\n\
-         goto retry\r\n\
-         :done\r\n\
-         start \"\" \"netspeed.exe\"\r\n"
-    );
+    let script = update_batch_script(viewer_ready);
     std::fs::write(&bat, script).map_err(|error| error.to_string())?;
 
     // CREATE_NO_WINDOW：不弹黑框
@@ -356,6 +345,41 @@ fn replace_and_restart(bytes: &[u8], viewer: Option<&[u8]>) -> Result<(), String
         .map_err(|error| error.to_string())?;
 
     std::process::exit(0);
+}
+
+/// 更新批处理：同目录相对文件名 + 全 ASCII。
+/// 看图器窗口开着时会锁住 netspeed-view.exe，单靠 move 会静默失败、主程序更新了
+/// 看图器还是旧的；看图器只读没有未保存状态，更新时直接结束它再替换。
+/// taskkill 返回时文件句柄不一定已释放，move 要重试；延时用 Windows 自带 ping，
+/// 不用 timeout（PATH 里混进 MSYS/Git 的 GNU timeout 时会报参数错误、循环空转）。
+fn update_batch_script(viewer_ready: bool) -> String {
+    let viewer_block = if viewer_ready {
+        "if not exist \"netspeed-view-new.exe\" goto after_viewer\r\n\
+         taskkill /f /im netspeed-view.exe > nul 2>&1\r\n\
+         set /a viewer_try=0\r\n\
+         :viewer_loop\r\n\
+         move /y \"netspeed-view-new.exe\" \"netspeed-view.exe\" > nul 2>&1\r\n\
+         if not exist \"netspeed-view-new.exe\" goto after_viewer\r\n\
+         set /a viewer_try=viewer_try+1\r\n\
+         if %viewer_try% GEQ 5 goto after_viewer\r\n\
+         ping -n 2 127.0.0.1 > nul\r\n\
+         goto viewer_loop\r\n\
+         :after_viewer\r\n"
+    } else {
+        ""
+    };
+    format!(
+        "@echo off\r\n\
+         cd /d \"%~dp0\"\r\n\
+         :retry\r\n\
+         move /y \"netspeed-new.exe\" \"netspeed.exe\" > nul 2>&1\r\n\
+         {viewer_block}\
+         if not exist \"netspeed-new.exe\" goto done\r\n\
+         ping -n 2 127.0.0.1 > nul\r\n\
+         goto retry\r\n\
+         :done\r\n\
+         start \"\" \"netspeed.exe\"\r\n"
+    )
 }
 
 #[cfg(test)]
@@ -410,6 +434,21 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592  netspeed.exe\n
             super::parse_checksum(&upper, "netspeed.exe").as_deref(),
             Some("a".repeat(64).as_str())
         );
+    }
+
+    #[test]
+    fn update_batch_closes_viewer_before_replacing_it() {
+        let script = super::update_batch_script(true);
+        assert!(script.contains("taskkill /f /im netspeed-view.exe"));
+        assert!(script.contains("netspeed-view-new.exe"));
+        assert!(script.contains("netspeed.exe"));
+        assert!(script.contains(":viewer_loop"), "句柄释放慢时要重试 move");
+        assert!(script.contains("ping -n 2 127.0.0.1"), "延时不能用可能被 PATH 劫持的 timeout");
+        // 没有新看图器时不要误杀正在用的看图器
+        let without = super::update_batch_script(false);
+        assert!(!without.contains("netspeed-view"));
+        assert!(without.contains("netspeed-new.exe"));
+        assert!(without.contains("ping -n 2 127.0.0.1"));
     }
 
     #[test]
