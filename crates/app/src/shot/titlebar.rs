@@ -7,7 +7,7 @@ pub(super) unsafe fn draw_title_bar(dc: HDC, editor: &mut Editor, client: RECT) 
     let ui = crate::theme::ui();
         // 窗口栏宽度跟图片一致（图很窄时至少放得下三个按钮），但绝不超过客户区：
         // 放大后 image_w 可能远大于 client.right，不夹住的话右上角三个按钮会画到窗口外面、点不到
-        let image_w = (editor.base.width as f32 * editor.scale) as i32;
+        let image_w = (editor.base.width as f32 * editor.scale).round() as i32;
         let bar_w = image_w.max(s(96.0)).min(client.right.max(0));
         let bar_left = ((client.right - bar_w) / 2).max(0);
         let strip_rect = RECT {
@@ -38,7 +38,8 @@ pub(super) unsafe fn draw_title_bar(dc: HDC, editor: &mut Editor, client: RECT) 
         let mut text_rect = RECT {
             left: strip_rect.left + s(10.0),
             top: 0,
-            right: strip_rect.right - s(92.0),
+            // 图特别窄时也不能让 right < left（DrawTextW 拿到负宽度会乱画/不画）
+            right: (strip_rect.right - s(92.0)).max(strip_rect.left + s(10.0)),
             bottom: editor.title_h,
         };
         let title = title_text(editor.tool);
@@ -61,10 +62,16 @@ pub(super) unsafe fn draw_title_bar(dc: HDC, editor: &mut Editor, client: RECT) 
                 right: bx + btn,
                 bottom: (editor.title_h - btn) / 2 + btn,
             };
+            // 和工具栏按钮一样给悬停/按下反馈：原来这三个按钮点了完全没反馈
+            let hot = editor.hover == Some(action);
+            let pressed = editor.pressed == Some(action);
+            if hot || pressed {
+                let fill = if pressed { ui.chip_hover } else { ui.chip };
+                round_rect_aa(dc, &rect, s(8.0), fill, fill);
+            }
             draw_action_icon(dc, action, rect, ui.text2, editor.stroke, true);
             editor.buttons.push((rect, action));
             bx += btn + s(4.0);
         }
     editor.title_rect
 }
-

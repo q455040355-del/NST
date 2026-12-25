@@ -8,6 +8,12 @@ use super::*;
 pub(super) unsafe fn draw_toolbar(dc: HDC, editor: &mut Editor, client: RECT) -> RECT {
     // 这一趟绘制共用一块 GDI+ 画布：底栏、图标、标签都是抗锯齿的
     let _aa = crate::aa::begin(dc);
+    editor.tooltip_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
 
     // 圆角矩形：优先抗锯齿，GDI+ 不可用时退回 GDI
     let round = |left: i32, top: i32, right: i32, bottom: i32, radius: i32, fill: u32, border: u32| {
@@ -41,11 +47,11 @@ pub(super) unsafe fn draw_toolbar(dc: HDC, editor: &mut Editor, client: RECT) ->
 
     // bool = 这一格前面要不要画一条分组竖线
 
-    // 没配置翻译 Key 时不显示「翻译」按钮
+    // 没开 OCR / 没配置翻译 Key 时不显示对应按钮（遵守「关掉的功能不露出入口」）
     let layout_items: Vec<(Action, bool)> = TOOLBAR_ITEMS
         .iter()
         .copied()
-        .filter(|(action, _)| !matches!(action, Action::Tool(Tool::Translate)) || translate_enabled())
+        .filter(|(action, _)| action_visible(*action, super::ocr_enabled(), translate_enabled()))
         .collect();
     let layout_items = layout_items.as_slice();
     let groups = layout_items.iter().filter(|(_, sep)| *sep).count() as i32;
@@ -111,6 +117,8 @@ pub(super) unsafe fn draw_toolbar(dc: HDC, editor: &mut Editor, client: RECT) ->
         let active = match action {
             Action::Tool(tool) => editor.tool == tool,
             Action::Topmost => editor.topmost,
+            // 美化是持久开关：开着时按钮要一直高亮，不能只在 toast 里说一声
+            Action::Beautify => editor.beautify,
             _ => false,
         };
         let pressed = editor.pressed == Some(action);
@@ -157,7 +165,9 @@ pub(super) unsafe fn draw_toolbar(dc: HDC, editor: &mut Editor, client: RECT) ->
 
     // 图标没有文字，靠 hover 时在底栏上方弹一个小标签（微信也是这么做的）
     if let Some((action, rect)) = hovered {
-        draw_bar_tooltip(dc, action, rect, bar_top, client.right, editor.stroke);
+        if let Some(tip) = draw_bar_tooltip(dc, action, rect, bar_top, client.right, editor.stroke) {
+            editor.tooltip_rect = tip;
+        }
     }
 
     editor.bar
@@ -179,7 +189,8 @@ pub(super) fn shortcut_of(action: Action) -> &'static str {
         Action::Tool(Tool::Pen) => "B",
         Action::Tool(Tool::Text) => "T",
         Action::Tool(Tool::Mosaic) => "M",
-        Action::Tool(Tool::Ocr) => "Ctrl+Shift+O",
+        // OCR 的 Ctrl+Shift+O 是主窗口注册的全局热键（且可在设置里改键），编辑窗里按会被
+        // 全局热键截走；这里不能再写死一个实际收不到的键。翻译没有全局热键，可以用编辑窗快捷键。
         Action::Tool(Tool::Translate) => "Ctrl+Shift+T",
         Action::Undo => "Ctrl+Z",
         Action::Redo => "Ctrl+Y",
@@ -225,14 +236,14 @@ pub(super) fn draw_bar_tooltip(
     bar_top: i32,
     client_right: i32,
     stroke: u8,
-) {
+) -> Option<RECT> {
     unsafe {
         let name = match action {
             Action::Stroke => STROKE_LABELS[stroke.min(2) as usize],
             _ => text_of_action(action),
         };
         if name.is_empty() {
-            return;
+            return None;
         }
         // 「矩形  R」：图标没文字，光看名字也认不出快捷键
         let key = shortcut_of(action);
@@ -274,5 +285,32 @@ pub(super) fn draw_bar_tooltip(
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
         SelectObject(dc, old_font);
+        Some(rect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_and_translate_buttons_follow_feature_switches() {
+        // 关掉 OCR / 没配翻译时，按钮不能露出入口；开着时正常显示
+        assert!(!action_visible(Action::Tool(Tool::Ocr), false, true));
+        assert!(action_visible(Action::Tool(Tool::Ocr), true, false));
+        assert!(!action_visible(Action::Tool(Tool::Translate), true, false));
+        assert!(action_visible(Action::Tool(Tool::Translate), false, true));
+        assert!(action_visible(Action::Tool(Tool::Move), false, false));
+        // 确认工具栏表里确实有这两项，避免上面的断言空转
+        assert!(TOOLBAR_ITEMS.iter().any(|(a, _)| *a == Action::Tool(Tool::Ocr)));
+        assert!(TOOLBAR_ITEMS.iter().any(|(a, _)| *a == Action::Tool(Tool::Translate)));
+    }
+
+    #[test]
+    fn editor_shortcuts_do_not_advertise_global_ocr_hotkey() {
+        // Ctrl+Shift+O 是主窗口的全局热键（且可改键），编辑窗工具提示不能再写死它
+        assert_eq!(shortcut_of(Action::Tool(Tool::Ocr)), "");
+        assert_eq!(shortcut_of(Action::Tool(Tool::Translate)), "Ctrl+Shift+T");
+        assert_eq!(shortcut_of(Action::Rotate), "Ctrl+R");
     }
 }

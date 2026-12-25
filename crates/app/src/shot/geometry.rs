@@ -93,12 +93,14 @@ pub(super) fn shape_bounds(shape: &Shape) -> (i32, i32, i32, i32) {
 /// 注意不能再用固定 80 图片像素当最小宽：那会让短文字离右边缘 80px 就夹住（高倍缩放下
 /// 屏幕上是几百像素空档），命中框也会大得离谱；短文字的易点范围放到 `shape_hit` 里按显示像素补。
 fn text_shape_width(text: &str) -> i32 {
-    super::measured_text_width(text).max(1)
+    super::measured_text_size(text).0.max(1)
 }
 
-/// 文字行高（图片坐标）：12pt 字体 16px，留一点行距；命中/夹取共用。
+/// 文字实际行高（图片坐标）：按 GDI 实测（12pt 字体在 96 DPI 下 cy 约 19px）。
+/// 不能像旧版那样固定写 24：那会让竖排夹取留出图片空档（600% 时屏幕上是几十像素），
+/// 短文字贴不到底边；点击的「易点高度」在 `shape_hit` 里按显示像素另补。
 fn text_shape_height() -> i32 {
-    (24.0 * super::ui_scale().max(0.5)).round() as i32
+    super::measured_text_height().max(1)
 }
 
 fn distance_to_segment(point: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f32 {
@@ -170,51 +172,55 @@ fn arrowhead_hit(
         || distance_to_segment(at, p2, p3) <= tolerance
 }
 
-/// 线条类描边的命中容差（图片坐标）：显示留白 pad + 半个实际线宽。
-/// 线宽是 `2 * STROKE_FACTORS[stroke]` 个显示像素（见 `stroke_width`），除回缩放就是
-/// `STROKE_FACTORS[stroke]` 个图片像素——不能写成固定 2+stroke*2 图片像素，否则 600% 时
-/// 粗线/粗画笔的命中范围会从 18px 线边一直放宽到 40 多 px。
-fn stroke_hit_tolerance(pad: i32, stroke: u8) -> f32 {
-    pad as f32 + super::STROKE_FACTORS[stroke.min(2) as usize]
+/// 线条类描边的命中容差（图片坐标）：显示留白 pad + 半个实际显示线宽。
+/// `stroke_width` 有 2 显示像素的下限，低倍缩放时半宽换算回图片坐标会变大，不能简单写 factor。
+fn stroke_hit_tolerance(pad: i32, stroke: u8, scale: f32) -> f32 {
+    let factor = super::STROKE_FACTORS[stroke.min(2) as usize];
+    let width_display = ((2.0 * factor) * scale).round().max(2.0);
+    pad as f32 + width_display / (2.0 * scale.abs().max(1e-4))
 }
 
-/// 高亮笔更粗：画笔画宽是 `9 * STROKE_FACTORS[stroke]`（显示像素），半宽换算回图片坐标是 4.5*factor。
-fn marker_hit_tolerance(pad: i32, stroke: u8) -> f32 {
-    pad as f32 + 4.5 * super::STROKE_FACTORS[stroke.min(2) as usize]
+/// 高亮笔更粗：画笔画宽是 `9 * STROKE_FACTORS[stroke]`（显示像素，最小 4 显示像素）。
+/// 低倍缩放到下限时半宽在图片坐标里会变大，也要按实际显示线宽换算。
+fn marker_hit_tolerance(pad: i32, stroke: u8, scale: f32) -> f32 {
+    let factor = super::STROKE_FACTORS[stroke.min(2) as usize];
+    let width_display = ((9.0 * factor).round() * scale).max(4.0);
+    pad as f32 + width_display / (2.0 * scale.abs().max(1e-4))
 }
 
 /// 命中判定：直线 / 箭头 / 画笔 / 高亮按真实几何算，不能拿包围盒凑合——
 /// 斜线的包围盒很大，点空白处也会把线拖走或删掉。
 pub(super) fn shape_hit(shape: &Shape, at: (i32, i32), pad: i32, scale: f32) -> bool {
-    let (left, top, right, bottom) = shape_bounds(shape);
-    let in_bbox =
-        at.0 >= left - pad && at.0 <= right + pad && at.1 >= top - pad && at.1 <= bottom + pad;
     match shape {
         Shape::Line { a, b, stroke } => {
-            distance_to_segment(at, *a, *b) <= stroke_hit_tolerance(pad, *stroke)
+            distance_to_segment(at, *a, *b) <= stroke_hit_tolerance(pad, *stroke, scale)
         }
         Shape::Arrow { a, b, stroke } => {
-            let tolerance = stroke_hit_tolerance(pad, *stroke);
+            let tolerance = stroke_hit_tolerance(pad, *stroke, scale);
             distance_to_segment(at, *a, *b) <= tolerance
                 || arrowhead_hit(*a, *b, *stroke, at, tolerance, scale)
         }
         Shape::Pen { points, stroke } => {
-            polyline_hit(points, at, stroke_hit_tolerance(pad, *stroke))
+            polyline_hit(points, at, stroke_hit_tolerance(pad, *stroke, scale))
         }
         Shape::Marker { points, stroke } => {
-            polyline_hit(points, at, marker_hit_tolerance(pad, *stroke))
+            polyline_hit(points, at, marker_hit_tolerance(pad, *stroke, scale))
         }
         Shape::Text { at: pos, text } => {
-            // 短文字的点击范围按「显示像素」给一个最小宽度（40 逻辑像素），
-            // 并跟着缩放换算回图片坐标；不能用固定 80 图片像素，放大到 600% 会变成几百像素的大框。
-            // 高度仍用文字行高（24*ui_scale 图片像素），上下再各留 pad。
+            // 短文字的点击范围按「显示像素」给一个最小宽度（40 逻辑像素）/高度（24 逻辑像素），
+            // 并跟着缩放换算回图片坐标；不能用固定图片像素，放大到 600% 会变成几百像素的大框，
+            // 缩小到 20% 时又只剩几像素高。
+            let ui = super::ui_scale().max(0.5);
+            let scale_abs = scale.abs().max(1e-4);
             let natural_w = text_shape_width(text) as f32;
-            let min_hit_w = 40.0 * super::ui_scale().max(0.5) / scale.abs().max(1e-4);
+            let natural_h = text_shape_height() as f32;
+            let hit_w = natural_w.max(40.0 * ui / scale_abs);
+            let hit_h = natural_h.max(24.0 * ui / scale_abs);
             let p = pad as f32;
             at.0 as f32 >= pos.0 as f32 - p
-                && at.0 as f32 <= pos.0 as f32 + natural_w.max(min_hit_w) + p
-                && at.1 >= pos.1 - pad
-                && at.1 <= pos.1 + text_shape_height() + pad
+                && at.0 as f32 <= pos.0 as f32 + hit_w + p
+                && at.1 as f32 >= pos.1 as f32 - p
+                && at.1 as f32 <= pos.1 as f32 + hit_h + p
         }
         Shape::Numbered { at: center, .. } => {
             let dx = (at.0 - center.0) as f32;
@@ -223,16 +229,23 @@ pub(super) fn shape_hit(shape: &Shape, at: (i32, i32), pad: i32, scale: f32) -> 
             let radius = 11.0_f32.max(7.0 / scale.abs().max(1e-4));
             (dx * dx + dy * dy).sqrt() <= radius + pad as f32
         }
-        _ => in_bbox,
+        _ => {
+            // 只有真正按包围盒命中的形状才量 bounds；文字/线条等在上面的分支已精确判定，
+            // 不用每帧再为它们做文字测量、包围盒计算
+            let (left, top, right, bottom) = shape_bounds(shape);
+            at.0 >= left - pad && at.0 <= right + pad && at.1 >= top - pad && at.1 <= bottom + pad
+        }
     }
 }
 
 pub(super) fn shape_at(editor: &Editor, at: (i32, i32)) -> Option<usize> {
     // 命中留白按 6 个「显示像素」换算成图片坐标：放大到 600% 不会隔老远就抓住标注，
     // 缩小到 20% 时细线也还有点得中的范围
+    // 注意不能给上限卡 80 图片像素：超长滚动截图缩小后 scale 可能只有 0.01，
+    // 80 图片像素只有 0.8 显示像素，线根本没法定中；按显示像素换算不设小上限。
     let pad = (6.0 / editor.scale.abs().max(1e-4))
         .round()
-        .clamp(1.0, 80.0) as i32;
+        .max(1.0) as i32;
     for (index, shape) in editor.shapes.iter().enumerate().rev() {
         if shape_hit(shape, at, pad, editor.scale) {
             return Some(index);
@@ -456,14 +469,34 @@ pub(super) fn window_rects(
 }
 
 
-pub(super) fn toolbar_width() -> i32 {
-    let count = TOOLBAR_ITEMS.len() as i32;
+/// 工具栏按钮是否显示：OCR 跟设置开关走，翻译看是否配了 Key。
+/// 放在这里让宽度计算和实际绘制共用同一份规则（隐藏的按钮不能再白占窗口宽度）。
+pub(super) fn action_visible(action: Action, ocr_on: bool, translate_on: bool) -> bool {
+    match action {
+        Action::Tool(Tool::Ocr) => ocr_on,
+        Action::Tool(Tool::Translate) => translate_on,
+        _ => true,
+    }
+}
+
+/// 按当前可见按钮算的工具栏自然宽度（纯函数，方便测试两种开关状态）
+pub(super) fn toolbar_width_for(ocr_on: bool, translate_on: bool) -> i32 {
+    let items: Vec<(Action, bool)> = TOOLBAR_ITEMS
+        .iter()
+        .copied()
+        .filter(|(action, _)| action_visible(*action, ocr_on, translate_on))
+        .collect();
+    let count = items.len() as i32;
     let item = s(30.0);
     let gap = s(2.0);
     let sep_w = s(11.0);
     let pad = s(6.0);
-    let groups = TOOLBAR_ITEMS.iter().filter(|(_, sep)| *sep).count() as i32;
-    count * item + (count - 1) * gap + groups * (sep_w + gap) + pad * 2
+    let groups = items.iter().filter(|(_, sep)| *sep).count() as i32;
+    count * item + (count - 1).max(0) * gap + groups * (sep_w + gap) + pad * 2
+}
+
+pub(super) fn toolbar_width() -> i32 {
+    toolbar_width_for(super::ocr_enabled(), super::translate_enabled())
 }
 
 
@@ -651,7 +684,10 @@ mod drag_tests {
                 "1px 的拖动不该成形"
             );
         }
-        assert!(shape_from_drag(Tool::Rect, (10, 10), (40, 12), 1).is_none() || true);
+        assert!(
+            shape_from_drag(Tool::Rect, (10, 10), (40, 12), 1).is_some(),
+            "矩形只要求一个轴移动 >=3，扁矩形也应成形（不要用 || true 把断言废掉）"
+        );
     }
 
     #[test]
@@ -757,17 +793,30 @@ mod move_tests {
         let dpi = super::ui_scale().max(0.5);
         let text = Shape::Text { at: (10, 10), text: "A".into() };
         let w = shape_bounds(&text).2 - 10;
-        // 300 宽的图：短文字应能拖到离右边缘只剩真实字宽，而不是被隐形的 80px 框挡住
+        let h = shape_bounds(&text).3 - 10;
+        // 300x200 的图：短文字应能拖到离右/下边缘只剩真实字宽/字高，而不是被隐形的最小框挡住
         let (dx, _) = clamp_shape_delta(&text, 500, 0, 300, 200, 1.0);
         assert_eq!(10 + w + dx, 300, "短文字能贴到右边缘");
         assert!(dx > 200, "不能再按 80 宽提前夹住: dx={dx}");
         assert!(w < (80.0 * dpi) as i32, "真实字宽应小于旧的最小 80 宽");
+        let (_, dy) = clamp_shape_delta(&text, 0, 500, 300, 200, 1.0);
+        assert_eq!(10 + h + dy, 200, "短文字也能贴到底边");
+        assert_eq!(h, text_shape_height(), "夹取高度是 GDI 实测行高，不留旧 24px 的空档");
+        assert!(
+            h <= (24.0 * dpi).round() as i32,
+            "行高不应超过旧版的 24*ui_scale: h={h} dpi={dpi}"
+        );
 
-        // 600% 放大时，短文字命中范围不能按旧 80 图片像素放大成几百像素
+        // 600% 放大时，短文字命中范围不能按旧 80x24 图片像素放大成几百像素
         let far = (10 + (80.0 * dpi) as i32, 20); // 旧框内、真实字和 40 逻辑像素命中区之外
         assert!(
             !shape_hit(&text, far, 1, 6.0),
             "高倍缩放下短文字右侧远处不应命中: {far:?}"
+        );
+        let far_below = (10 + w / 2, 10 + h + 2);
+        assert!(
+            !shape_hit(&text, far_below, 1, 6.0),
+            "高倍缩放下短文字下方远处不应命中: {far_below:?}"
         );
         let near = (10 + w, 20);
         assert!(shape_hit(&text, near, 1, 6.0), "真实字右侧附近仍要能点中");
@@ -836,6 +885,11 @@ mod hit_tests {
         editor.scale = 0.2;
         assert!(shape_at(&editor, (50, 20)).is_some(), "缩小时细线也要能点中");
         assert!(shape_at(&editor, (50, 50)).is_none());
+        // 超长滚动截图 + 20% 缩放：scale 可能低到 0.01，6 显示像素 = 600 图片像素，
+        // 不能被旧的 80 图片像素上限卡成 0.8 显示像素
+        editor.scale = 0.01;
+        assert!(shape_at(&editor, (50, 500)).is_some(), "极小 scale 下 5 显示像素也应命中");
+        assert!(shape_at(&editor, (50, 710)).is_none(), "超过 6 显示像素留白 + 线半宽后应落空");
     }
 
     #[test]
@@ -856,6 +910,17 @@ mod hit_tests {
         assert!(!shape_hit(&marker, (20, 50), 6, 1.0));
         assert!(shape_hit(&marker, (14, 50), 1, 6.0));
         assert!(!shape_hit(&marker, (15, 50), 1, 6.0));
+
+        // 低倍缩放（20%）：线宽/高亮都有最小显示宽度，换算回图片坐标后容差要跟着变大，
+        // 不能还按 1*factor / 4.5*factor 图片像素算（那样可见边缘会点不中）
+        let thin = Shape::Line { a: (0, 0), b: (100, 0), stroke: 0 };
+        // 最小 2 显示像素宽 → 半宽 1 显示 px = 5 图片 px；pad=30 → 35 图片 px（=7 显示 px）
+        assert!(shape_hit(&thin, (50, 35), 30, 0.2), "低倍下细线可见边缘要能点中");
+        assert!(!shape_hit(&thin, (50, 36), 30, 0.2));
+        let thin_marker = Shape::Marker { points: vec![(0, 0), (0, 100)], stroke: 0 };
+        // 最小 4 显示像素宽 → 半宽 2 显示 px = 10 图片 px；pad=30 → 40 图片 px（=8 显示 px）
+        assert!(shape_hit(&thin_marker, (40, 50), 30, 0.2), "低倍下高亮可见边缘要能点中");
+        assert!(!shape_hit(&thin_marker, (41, 50), 30, 0.2));
     }
 
     #[test]
@@ -876,7 +941,9 @@ mod hit_tests {
     fn text_bounds_use_real_font_and_grow_with_long_text() {
         let dpi = super::ui_scale().max(0.5);
         let min_w = (80.0 * dpi).round() as i32;
-        let tall = (24.0 * dpi).round() as i32;
+        let tall = text_shape_height();
+        assert_eq!(tall, super::super::measured_text_height(), "文字行高用 GDI 实测值");
+        assert!(tall >= (16.0 * dpi).round() as i32, "行高至少要覆盖 16px 字号");
         let short = Shape::Text { at: (10, 10), text: "A".into() };
         let short_bounds = shape_bounds(&short);
         assert_eq!(
