@@ -75,6 +75,9 @@ use crate::WM_APP_SHOT_FIRE;
 
 /// 标记：截图/编辑进行中（面板的自动显示要让路）。
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Shift+F1 已排队的重复截图：复用 WM_APP_SHOT_FIRE 回到 UI 线程再抓屏，
+/// 不另加主窗口消息常量（main.rs 是 CRLF，能不动就不动）
+static REPEAT_PENDING: AtomicBool = AtomicBool::new(false);
 /// 设置里的取字（OCR）开关：关掉后截图工具栏不出现 OCR，热键也不会触发
 static OCR_ENABLED: AtomicBool = AtomicBool::new(false);
 /// 设置里填了翻译 Key 之后，工具栏才出现「翻译」
@@ -130,18 +133,46 @@ pub fn request_repeat(panel: HWND) {
     if ACTIVE.load(Ordering::SeqCst) || crate::gifrec::is_recording() {
         return;
     }
-    let (x, y, w, h) = unsafe { GIF_RECT };
+    let (_, _, w, h) = unsafe { GIF_RECT };
     if w < 8 || h < 8 {
         request(panel);
         return;
     }
+    if ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        MODE = Mode::Edit;
+        PANEL = panel;
+        RESTORE_PANEL = IsWindowVisible(panel) != 0;
+        if RESTORE_PANEL {
+            ShowWindow(panel, SW_HIDE);
+        }
+    }
+    REPEAT_PENDING.store(true, Ordering::SeqCst);
+    // 和普通截图一样先藏面板、等 DWM 合成完成再抓屏：以前这里是同步直接抓，
+    // 面板没藏且 ACTIVE 没置位，截到任务栏区域会把面板自己拍进去、热键还能重入
+    let handle = panel as usize;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        unsafe {
+            PostMessageW(handle as HWND, WM_APP_SHOT_FIRE, 0, 0);
+        }
+    });
+}
+
+/// Shift+F1 的延时抓屏回调：面板已隐藏，按上次区域截图并直接进编辑窗
+pub(crate) unsafe fn fire_repeat(panel: HWND) {
+    let (x, y, w, h) = GIF_RECT;
+    if w < 8 || h < 8 {
+        finish_capture();
+        return;
+    }
     let Some(bitmap) = capture_rect(x, y, w, h) else {
-        request(panel);
+        finish_capture();
         return;
     };
-    unsafe {
-        open_editor(panel, bitmap, GIF_RECT);
-    }
+    open_editor(panel, bitmap, GIF_RECT);
 }
 
 pub fn request(panel: HWND) {
@@ -177,6 +208,7 @@ fn start(panel: HWND, mode: Mode) {
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
+    REPEAT_PENDING.store(false, Ordering::SeqCst);
 
     unsafe {
         MODE = mode;
@@ -1163,6 +1195,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
 /// 抓屏并铺开选区遮罩。
 pub unsafe fn begin(panel: HWND) {
+    // Shift+F1 重复上次区域：和普通截图共用「延时 PostMessage 回 UI 线程」的入口，
+    // 但跳过遮罩直接按上次区域抓屏开编辑窗
+    if REPEAT_PENDING.swap(false, Ordering::SeqCst) {
+        fire_repeat(panel);
+        return;
+    }
     PANEL = panel;
 
     let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -1344,6 +1382,17 @@ const STROKE_FACTORS: [f32; 3] = [1.0, 1.8, 3.0];
 fn stroke_width(scale: f32, stroke: u8) -> i32 {
     let factor = STROKE_FACTORS[stroke.min(2) as usize];
     ((2.0 * factor) * scale).round().max(2.0) as i32
+}
+
+/// 序号红圈的显示半径：低倍缩放下最小 7 显示像素（见 draw_numbered）
+fn numbered_display_radius(scale: f32) -> f32 {
+    (11.0 * scale.abs()).round().max(7.0)
+}
+
+/// 序号红圈在图片坐标下的半径：命中/夹取必须和实际绘制的 round 结果一致，
+/// 不能单独用未取整的 11 或 7/scale 各算一份（中低缩放下最多差近 0.5 显示像素）
+fn numbered_radius(scale: f32) -> f32 {
+    numbered_display_radius(scale) / scale.abs().max(1e-4)
 }
 
 /// 马赛克格子也跟着浓淡走：细 = 格子更小（更细的码）
@@ -1797,10 +1846,19 @@ fn title_text(tool: Tool) -> String {
 }
 
 /// 拖直线/箭头时在终点旁边显示角度（0~180 度，水平是 0）
-fn draw_angle_hint(dc: HDC, from: (i32, i32), to: (i32, i32), scale: f32) {
+fn draw_angle_hint(
+    dc: HDC,
+    from: (i32, i32),
+    to: (i32, i32),
+    scale: f32,
+    bounds: (i32, i32),
+) {
     let dx = (to.0 - from.0) as f32;
     let dy = (to.1 - from.1) as f32;
-    if (dx * dx + dy * dy).sqrt() < 12.0 {
+    // 阈值按显示像素算：dx/dy 是图片坐标，600% 时 12 图片像素=72 屏幕像素，
+    // 原来拖 70px 的箭头一直不出角度；缩到 20% 时两三像素的误触反而弹角度标签
+    let display_length = (dx * dx + dy * dy).sqrt() * scale.abs();
+    if display_length < s(12.0) as f32 {
         return;
     }
     let mut angle = dy.atan2(dx).to_degrees();
@@ -1818,11 +1876,14 @@ fn draw_angle_hint(dc: HDC, from: (i32, i32), to: (i32, i32), scale: f32) {
         SetBkMode(dc, TRANSPARENT as i32);
         let width = wide_width(dc, &text) + s(14.0);
         let height = s(20.0);
+        // 角度胶囊夹进图片里：箭头往右/下边缘拖时原来胶囊会跑到图片外，被窗口区域裁掉
+        let pill_left = (x + s(12.0)).min((bounds.0 - width).max(0)).max(0);
+        let pill_top = (y + s(10.0)).min((bounds.1 - height).max(0)).max(0);
         let pill = RECT {
-            left: x + s(12.0),
-            top: y + s(10.0),
-            right: x + s(12.0) + width,
-            bottom: y + s(10.0) + height,
+            left: pill_left,
+            top: pill_top,
+            right: pill_left + width,
+            bottom: pill_top + height,
         };
         round_rect_aa(dc, &pill, height, 0x00F2_3A3A, 0x00F2_3A3A);
         SetTextColor(dc, 0x00FF_FFFF);
@@ -1942,13 +2003,28 @@ unsafe fn editor_paint(hwnd: HWND) {
         if need > client.right {
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut rect);
+            // 撑宽时窗口可能贴着右边缘：只改宽度会直接伸到工作区外，先按窗口中心所在屏夹 x/y
+            let anchor = POINT {
+                x: (rect.left + rect.right) / 2,
+                y: (rect.top + rect.bottom) / 2,
+            };
+            let work = crate::work_area_at(anchor);
+            let height = rect.bottom - rect.top;
+            let x = rect
+                .left
+                .min((work.right - need).max(work.left))
+                .max(work.left);
+            let y = rect
+                .top
+                .min((work.bottom - height).max(work.top))
+                .max(work.top);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
-                rect.left,
-                rect.top,
+                x,
+                y,
                 need,
-                rect.bottom - rect.top,
+                height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             // 窗口变宽后把图片重新居中，别让图和居中的标题栏错位
@@ -2104,16 +2180,21 @@ fn clamp_image(editor: &mut Editor, client: RECT) {
 /// 同时把缩放基准重置成新适配比例：否则 base_scale/zoom 还是旋转前的值，
 /// 之后 Ctrl+0 会回到旧方向的适配比例，滚轮倍率范围也会错。
 fn refit_after_rotate(editor: &mut Editor, client: RECT, work_w: i32, work_h: i32) {
-    let view_w = ((work_w.max(1) as f32) * 0.85).round() as i32;
-    let view_h = (((work_h.max(1) as f32) * 0.8).round() as i32
-        - editor.title_h
-        - editor.bottom_strip)
-        .max(1);
+    let (view_w, view_h) = fit_view_size(work_w, work_h, editor.title_h, editor.bottom_strip);
     let fitted = fit_scale(editor.base.width, editor.base.height, view_w, view_h).min(1.0);
     editor.scale = fitted;
     editor.base_scale = fitted;
     editor.zoom = 1.0;
     clamp_image(editor, client);
+}
+
+/// 适配显示区大小：首开、换屏重排、旋转后重适配三处共用同一套 85%/80% 取整公式。
+/// 原来三处分别用截断/不取整/四舍五入，奇偶工作区下会差 1px，同一张图转一下方向适配比例就变。
+fn fit_view_size(work_w: i32, work_h: i32, title: i32, strip: i32) -> (i32, i32) {
+    (
+        ((work_w.max(1) as f32) * 0.85).round().max(1.0) as i32,
+        (((work_h.max(1) as f32) * 0.8).round() as i32 - title - strip).max(1),
+    )
 }
 
 /// 键盘缩放锚点：图片可视区中心（不含标题栏和工具栏带子）
@@ -2262,12 +2343,16 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
 
     // 正在拖拽的图形（临时）
     let width = stroke_width(editor.scale, editor.stroke);
+    let preview_bounds = (
+        (editor.base.width as f32 * editor.scale).round() as i32,
+        (editor.base.height as f32 * editor.scale).round() as i32,
+    );
     if let (Some(from), Some(to)) = (editor.drag_from, editor.drag_to) {
         match editor.tool {
             Tool::Arrow => {
                 let to = snap_angle(from, to);
                 draw_arrow(dc, from, to, width, editor.scale);
-                draw_angle_hint(dc, from, to, editor.scale);
+                draw_angle_hint(dc, from, to, editor.scale, preview_bounds);
             }
             Tool::Rect => draw_rect(dc, from, to, width, editor.scale),
             Tool::Square => draw_rect(dc, from, squared(from, to), width, editor.scale),
@@ -2275,7 +2360,7 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
             Tool::Line => {
                 let to = snap_angle(from, to);
                 draw_line(dc, from, to, width, editor.scale);
-                draw_angle_hint(dc, from, to, editor.scale);
+                draw_angle_hint(dc, from, to, editor.scale, preview_bounds);
             }
             // 序号是点一下放一个，提交时用的是按下点 from；预览也跟着按下的点走，别跟着鼠标跑
             Tool::Numbered => draw_numbered(dc, from, editor.next_number, editor.scale),
@@ -2283,9 +2368,11 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
             Tool::Mosaic => {
                 // 实时看到打码效果，外面再套一层选框（坐标就是图片坐标，换算交给 draw_mosaic）
                 draw_mosaic(dc, &editor.base, from, to, editor.scale, mosaic_block(editor.scale, editor.stroke));
-                draw_drag_frame(dc, from, to, editor.scale);
+                draw_drag_frame(dc, from, to, editor.scale, preview_bounds);
             }
-            Tool::Text | Tool::Ocr | Tool::Translate => draw_drag_frame(dc, from, to, editor.scale),
+            Tool::Text | Tool::Ocr | Tool::Translate => {
+                draw_drag_frame(dc, from, to, editor.scale, preview_bounds)
+            }
             _ => {}
         }
     }
@@ -2298,9 +2385,15 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
 
     // 正在输入文字：把位置框出来，免得白底白字看不见输入框在哪
     if let Some(text) = &editor.text {
-        let height = (24.0 * editor.scale).round().max(1.0) as i32;
+        // 必须和 start_text 里实际 EDIT 子窗的尺寸一致（含窄图/低缩放下的尺寸上限）
+        let (width, height) = text_edit_metrics(
+            editor.base.width,
+            editor.base.height,
+            editor.scale,
+            text.width,
+        );
         let (left, top) = scaled(text.at, editor.scale);
-        let right = left + ((text.width as f32 * editor.scale) as i32).max(40);
+        let right = left + width;
         let bottom = top + height;
         let pen = CreatePen(2, 1, crate::theme::ui().accent); // PS_DOT
         let old = SelectObject(dc, pen as HGDIOBJ);
@@ -2327,7 +2420,7 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
             .min(client.right - 1);
         let bottom = (editor.image_top + (editor.base.height as f32 * editor.scale).round() as i32)
             .min(view.bottom.saturating_sub(1));
-        if right > left && bottom > top {
+        if right > left + 1 && bottom > top + 1 {
             // 图边上是深色就画白线，浅色就画浅灰线，保证描边总看得见
             let border = if edge_is_dark(&editor.base) {
                 0x00FF_FFFF
@@ -2337,8 +2430,10 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
             let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, 1, border);
             let old = SelectObject(dc, pen as HGDIOBJ);
             let brush = SelectObject(dc, GetStockObject(5) as HGDIOBJ); // NULL_BRUSH
-            // 描边画在图片边界的「内侧」1px：图贴着窗口左边/上边时也能看见
-            windows_sys::Win32::Graphics::Gdi::Rectangle(dc, left, top, right - 1, bottom - 1);
+            // 描边画在图片边界的「内侧」1px：四边都缩进 1px，图贴边时也能看见。
+            // GDI Rectangle 的 right/bottom 是排他坐标，传 right/bottom 才落在
+            // right-1/bottom-1；旧写法传 right-1/bottom-1，导致右/下各多缩 1px、四边不对称
+            windows_sys::Win32::Graphics::Gdi::Rectangle(dc, left + 1, top + 1, right, bottom);
             SelectObject(dc, brush);
             SelectObject(dc, old);
             DeleteObject(pen as *mut _);
@@ -2389,7 +2484,9 @@ unsafe fn editor_draw(dc: HDC, editor: &mut Editor, client: RECT) {
 /// 调试用：把编辑窗（图片 + 一条底栏）离屏画出来存成 PNG，不弹窗。
 /// 设了 `NST_EDITOR_PREVIEW=<路径>` 就走这里，改工具栏 / 图标时不用真截图就能看效果。
 pub unsafe fn preview_png(path: &str) -> bool {
-    let width = toolbar_width().max(900);
+    // 和真实编辑窗一样给工具栏两侧留 s(16) 边距；原来宽度只取 toolbar_width()，
+    // draw_toolbar 的 bar_left 被 max(s8) 顶到 8，最右按钮/阴影超出画布被裁掉
+    let width = (toolbar_width() + s(16.0)).max(900);
     let height = 560;
 
     // 假的「截图内容」：上面一条深色标题栏，下面浅灰底 + 两个色块，方便看底栏压在哪里
@@ -3482,8 +3579,12 @@ fn beautify_bitmap(source: &Bitmap) -> Bitmap {
     let height = source.height + pad * 2;
     let min_side = source.width.min(source.height);
     // 小图（<28px）上 radius 不能超过短边一半，否则左右圆角判定区间重叠、四角切得不对称；
-    // 1px 图 radius=0 不切角，否则唯一像素会被当角落整块切掉
-    let radius = 14.max((min_side as f32 * 0.02) as i32).min(min_side / 2);
+    // 1px/2px 图任意像素都是角落，radius 必须为 0，否则原图像素会被整块切光只剩背景
+    let radius = if min_side < 3 {
+        0
+    } else {
+        14.max((min_side as f32 * 0.02) as i32).min(min_side / 2)
+    };
     let mut out = Bitmap {
         width,
         height,
@@ -3834,7 +3935,12 @@ fn save_bitmap(bitmap: &Bitmap, owner: HWND) -> SaveOutcome {
             None => return SaveOutcome::Failed,
         };
 
-        if buffer.save(&path).is_ok() {
+        // 始终按 PNG 编码：README 承诺「另存为 PNG」，而 image::save 会按扩展名猜格式；
+        // 用户从「所有文件」里敲个 .jpg/.bmp 时，旧代码要么按错格式保存、要么直接失败并误报磁盘/权限问题
+        if buffer
+            .save_with_format(&path, image::ImageFormat::Png)
+            .is_ok()
+        {
             SaveOutcome::Saved(path)
         } else {
             SaveOutcome::Failed
@@ -3842,7 +3948,7 @@ fn save_bitmap(bitmap: &Bitmap, owner: HWND) -> SaveOutcome {
     }
 }
 
-fn open_pin(bitmap: Bitmap) {
+fn open_pin(bitmap: Bitmap) -> bool {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide(PIN_CLASS);
@@ -3896,7 +4002,7 @@ fn open_pin(bitmap: Bitmap) {
 
         if hwnd.is_null() {
             drop(Box::from_raw(state));
-            return;
+            return false;
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
@@ -3905,6 +4011,7 @@ fn open_pin(bitmap: Bitmap) {
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        true
     }
 }
 
@@ -4042,6 +4149,20 @@ unsafe fn commit_text(parent: HWND) {
     InvalidateRect(parent, std::ptr::null(), 0);
 }
 
+/// 文字输入框的实际物理宽高：start_text、输入虚线框、贴边夹取三处共用。
+/// 最小 s160×18；但图片本身显示得比这更窄/更矮时，编辑框不能超出图片可视区，
+/// 否则会被窗口区域裁掉（窄截图/极低缩放下打字看不见光标）。
+fn text_edit_metrics(base_w: i32, base_h: i32, scale: f32, box_width: i32) -> (i32, i32) {
+    let display_w = (base_w.max(1) as f32 * scale).round().max(1.0) as i32;
+    let display_h = (base_h.max(1) as f32 * scale).round().max(1.0) as i32;
+    let min_w = s(160.0).min(display_w);
+    let min_h = 18.min(display_h);
+    (
+        ((box_width as f32 * scale).round() as i32).max(min_w),
+        ((s(26.0) as f32 * scale).round() as i32).max(min_h),
+    )
+}
+
 unsafe fn start_text(parent: HWND, at: (i32, i32), box_width: i32) {
     let editor = editor_state(parent);
     if editor.is_null() {
@@ -4057,13 +4178,16 @@ unsafe fn start_text(parent: HWND, at: (i32, i32), box_width: i32) {
     let scale = editor_ref.scale;
     // 输入框里的字必须和画上去的一样大：提交后 Shape::Text 用 12×scale 画，
     // 输入时却用 12 号字的话，缩放一放大就会「打完字突然变大」
-    let height = (s(26.0) as f32 * scale).round().max(18.0) as i32;
+    let (width, height) = text_edit_metrics(
+        editor_ref.base.width,
+        editor_ref.base.height,
+        scale,
+        box_width,
+    );
     // 和 draw_shapes 一样用 round（scaled）：截断会让输入框和落笔位置在非整数缩放下差 1px
     let (at_x, at_y) = scaled(at, scale);
     let left = editor_ref.image_left + at_x;
     let top = editor_ref.image_top + at_y;
-    // 输入框至少 160，跟着拖出来的框宽（超长会横向滚动）
-    let width = ((box_width as f32 * scale).round() as i32).max(s(160.0));
 
     let edit = CreateWindowExW(
         0,
@@ -4139,7 +4263,7 @@ unsafe fn editor_command(hwnd: HWND, action: Action) {
             show_toast(
                 hwnd,
                 if editor.beautify {
-                    "美化：已开（复制/保存时加留白）"
+                    "美化：已开（复制/保存/贴图时加留白）"
                 } else {
                     "美化：已关"
                 },
@@ -4149,6 +4273,9 @@ unsafe fn editor_command(hwnd: HWND, action: Action) {
         Action::Stroke => {
             let editor = &mut *editor;
             editor.stroke = (editor.stroke + 1) % 3;
+            let label = STROKE_LABELS[editor.stroke.min(2) as usize];
+            // hover 时 tooltip 虽会变，但鼠标一移开就看不到当前档位；给个短提示
+            show_toast(hwnd, &format!("笔触：{label}"));
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         Action::Copy => {
@@ -4189,7 +4316,10 @@ unsafe fn editor_command(hwnd: HWND, action: Action) {
             commit_text(hwnd);
             let editor = &*editor;
             let bitmap = composite(editor);
-            open_pin(bitmap);
+            if !open_pin(bitmap) {
+                // 以前 CreateWindow 失败完全静默，用户点了「贴图」什么都没发生
+                show_toast(hwnd, "贴图失败：无法创建贴图窗口");
+            }
         }
         Action::Topmost => {
             let editor = &mut *editor;
@@ -4259,6 +4389,9 @@ unsafe fn select_tool_by_key(hwnd: HWND, tool: Tool) {
     editor.drag_from = None;
     editor.drag_to = None;
     editor.pen_points.clear();
+    // 鼠标正按着某个工具栏按钮时按字母切工具：松开鼠标不能再触发那个旧按钮
+    // （否则按着「复制」按 V，松手会复制并关窗）
+    editor.pressed = None;
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
@@ -4333,10 +4466,8 @@ unsafe fn editor_relayout(hwnd: HWND, suggested: *const RECT) {
     let work_h = (work.bottom - work.top).max(1);
     let title = s(30.0);
     let strip = s(54.0);
-    let chrome = title + strip;
-    let max_w = (work_w as f32 * 0.85).max(1.0);
-    let max_h = ((work_h as f32 * 0.8) as i32 - chrome).max(1);
-    let scale = (max_w / editor.base.width as f32)
+    let (max_w, max_h) = fit_view_size(work_w, work_h, title, strip);
+    let scale = (max_w as f32 / editor.base.width as f32)
         .min(max_h as f32 / editor.base.height as f32)
         .min(1.0);
 
@@ -4885,12 +5016,46 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         // 文字框高度始终由字号决定，拖拽高度本来就没参与布局。
                         // 点击/几乎没拖时按 300 逻辑像素显示宽给默认输入框：高倍缩放下字体很大，
                         // 若仍只给 160 物理像素，输入框里只能看到一两个大字
+                        let scale = editor.scale.max(0.01);
+                        let image_w = editor.base.width.max(1);
+                        let image_h = editor.base.height.max(1);
+                        // 输入框高度（图片坐标，和 text_edit_metrics 的实际物理高度对应）
+                        let edit_h =
+                            (text_edit_metrics(image_w, image_h, scale, 0).1 as f32 / scale).ceil()
+                                as i32;
+                        let mut text_left = left;
                         let box_width = if right - left >= 8 {
                             right - left
                         } else {
-                            (((s(300.0)) as f32) / editor.scale.max(0.01)).ceil() as i32
+                            let want = (((s(300.0)) as f32) / scale).ceil() as i32;
+                            // 最小输入框在窄图上会被压到图片显示宽度，下面的 min_w 跟着实际走
+                            let display_w =
+                                (image_w as f32 * scale).round().max(1.0) as i32;
+                            let min_w =
+                                (((s(160.0).min(display_w)) as f32) / scale).ceil() as i32;
+                            if left + want <= image_w {
+                                want
+                            } else if image_w - left >= min_w {
+                                // 右边放不下 300，但还够一个最小输入框：收窄到贴右边，不动起笔点
+                                image_w - left
+                            } else {
+                                // 离右边缘太近：收窄到最小输入框并把它贴到右边，起笔点只左移
+                                // 刚好够用的距离；否则 EDIT 子窗被窗口区域裁掉，打长一点光标就看不见了
+                                let w = min_w.min(image_w);
+                                text_left = (image_w - w).max(0);
+                                w
+                            }
                         };
-                        pending_text = Some(((left, top), box_width));
+                        // 拖动框比最小输入框（s160）还窄、又贴着右边缘时，实际 EDIT 会按 160 宽
+                        // 向右溢出；按实际宽度再夹一次起笔点
+                        let physical_w = text_edit_metrics(image_w, image_h, scale, box_width).0;
+                        let needed_w = (physical_w as f32 / scale).ceil() as i32;
+                        if text_left + needed_w > image_w {
+                            text_left = (image_w - needed_w).max(0);
+                        }
+                        // 贴下边缘点文字时同样把起笔点上移，避免输入框落在图片可视区外被裁掉
+                        let text_top = top.min((image_h - edit_h).max(0));
+                        pending_text = Some(((text_left, text_top), box_width));
                     }
                     Tool::Translate if wide_enough => {
                         let region = editor.base.crop(left, top, right - left, bottom - top);
@@ -4938,6 +5103,14 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 let editor = editor_state(hwnd);
                 !editor.is_null() && (*editor).text.is_some()
             };
+            if !typing {
+                // 鼠标正按着某个工具栏/标题栏按钮时按了键盘（切工具、Ctrl+Z、Ctrl+S、Enter…）：
+                // 这次按压作废，松手不能再去执行旧按钮（例如按着「复制」按 V 松手会关窗）
+                let pressed = editor_state(hwnd);
+                if !pressed.is_null() && (*pressed).pressed.take().is_some() {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
             if !typing {
                 let ctrl = GetKeyState(0x11) < 0;
                 let alt = GetKeyState(0x12) < 0;
@@ -5073,6 +5246,15 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 /// 打开编辑窗（截图选好区域后调用）。
 pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32)) {
     PANEL = panel;
+    // 遮罩确认后先 DestroyWindow 再 deliver，finish_capture 已经把 ACTIVE 清掉并把面板恢复；
+    // 编辑窗同样是一次截图会话：这里重新占位并藏起面板，否则编辑期间面板会自动弹出、
+    // 截图热键也能再叠一层遮罩。重复截图路径已占位时保持原来的 RESTORE_PANEL 不变。
+    if !ACTIVE.swap(true, Ordering::SeqCst) {
+        RESTORE_PANEL = IsWindowVisible(panel) != 0;
+        if RESTORE_PANEL {
+            ShowWindow(panel, SW_HIDE);
+        }
+    }
 
     let instance = GetModuleHandleW(std::ptr::null());
     let class = wide(EDITOR_CLASS);
@@ -5091,18 +5273,21 @@ pub unsafe fn open_editor(panel: HWND, bitmap: Bitmap, rect: (i32, i32, i32, i32
     RegisterClassW(&wc);
 
     // 显示尺寸：不超过「截图所在那块屏」工作区的 85%
-    let mut cursor = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut cursor);
-    use_scale_at(cursor);
-    let work = crate::work_area_at(cursor);
-    let max_w = ((work.right - work.left) as f32 * 0.85) as i32;
+    // 用截图区域中心而不是当前鼠标位置选屏：Shift+F1 重复上次区域时鼠标可能已经移到
+    // 另一块不同 DPI 的屏，按光标算会把窗口缩放/夹到错误显示器、还沿用错屏的字号
+    let anchor = POINT {
+        x: rect.0 + rect.2 / 2,
+        y: rect.1 + rect.3 / 2,
+    };
+    use_scale_at(anchor);
+    let work = crate::work_area_at(anchor);
     // 顶部标题栏 + 底部工具栏带子都要占高度，算缩放时先扣掉，否则窗口比屏幕高、底部会被裁掉
     let title = s(30.0);
     let strip = s(54.0);
     let chrome = title + strip;
     let work_w = work.right - work.left;
     let work_h = work.bottom - work.top;
-    let max_h = (work_h as f32 * 0.8) as i32 - chrome;
+    let (max_w, max_h) = fit_view_size(work_w, work_h, title, strip);
 
     let mut scale = (max_w as f32 / bitmap.width as f32)
         .min(max_h as f32 / bitmap.height as f32)
@@ -5327,19 +5512,20 @@ mod editor_history_tests {
         editor.push_shape(rect((10, 10), (30, 20)));
         editor.push_shape(rect((50, 50), (70, 60)));
         editor.rotate_shapes(100, 100);
-        // 旋转后当前标注坐标已转：第一块 (10,10)-(30,20) → (79,10)-(89,30)
-        assert_eq!(shape_bounds(&editor.shapes[0]), (79, 10, 89, 30));
+        // 旋转后当前标注坐标已转：第一块 (10,10)-(30,20) → (80,10)-(90,30)
+        // （闭合矩形按排他边界映射，不能像像素点那样左偏 1px）
+        assert_eq!(shape_bounds(&editor.shapes[0]), (80, 10, 90, 30));
         assert!(editor.undo(), "旋转后仍能撤销上一笔");
         assert_eq!(editor.shapes.len(), 1);
         assert_eq!(
             shape_bounds(&editor.shapes[0]),
-            (79, 10, 89, 30),
+            (80, 10, 90, 30),
             "恢复出来的历史快照也要是旋转后的坐标"
         );
         // 撤销前那次旋转也把 future 里的快照转了：重做回来的是旋转后的坐标
         assert!(editor.redo());
         assert_eq!(editor.shapes.len(), 2);
-        assert_eq!(shape_bounds(&editor.shapes[1]), (39, 50, 49, 70));
+        assert_eq!(shape_bounds(&editor.shapes[1]), (40, 50, 50, 70));
     }
 
     #[test]
@@ -5467,6 +5653,21 @@ mod beautify_tests {
         assert_eq!(pixel(17, 5), source, "右侧对称位置也应保留原图");
         assert_ne!(pixel(0, 0), source, "角落应被背景色切掉");
     }
+
+    #[test]
+    fn beautify_two_pixel_image_keeps_all_pixels() {
+        // 2×2 的有效截图在旧逻辑下 radius=1，四个像素全算角落被切光，导出只剩留白
+        let out = beautify_bitmap(&solid(2, 2));
+        let pad = 28;
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let offset = (((y + pad) * out.width + (x + pad)) as usize) * 4;
+            assert_eq!(
+                &out.pixels[offset..offset + 3],
+                &[30, 60, 200],
+                "2×2 原图的 ({x},{y}) 不能因圆角被切掉"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5554,6 +5755,14 @@ mod editor_geometry_tests {
         let long = fit_scale(40000, 2400, 1632, 748);
         assert!(long < 0.05, "长图适配比例应小于 0.05，实得 {long}");
         assert!(40000.0 * long <= 1632.5, "旋转后不能超出工作区宽度");
+    }
+
+    #[test]
+    fn fit_view_size_rounds_consistently_for_odd_work_areas() {
+        // 1921×1041 这种奇数工作区：85%/80% 都四舍五入，首开/换屏/旋转三处结果必须一致
+        assert_eq!(fit_view_size(1921, 1041, 30, 54), (1633, 749));
+        // 极端小工作区不能给出 0 或负的可视尺寸
+        assert_eq!(fit_view_size(0, 0, 30, 54), (1, 1));
     }
 
     #[test]

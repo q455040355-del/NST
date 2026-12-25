@@ -184,7 +184,9 @@ fn stroke_hit_tolerance(pad: i32, stroke: u8, scale: f32) -> f32 {
 /// 低倍缩放到下限时半宽在图片坐标里会变大，也要按实际显示线宽换算。
 fn marker_hit_tolerance(pad: i32, stroke: u8, scale: f32) -> f32 {
     let factor = super::STROKE_FACTORS[stroke.min(2) as usize];
-    let width_display = ((9.0 * factor).round() * scale).max(4.0);
+    // 和 draw_marker 一样先取整数笔宽（GDI 笔宽是整数），不能用未截断的浮点宽度，
+    // 否则高亮笔边缘会多出不到 1 显示像素的命中区，点在笔迹外也能选中
+    let width_display = (((9.0 * factor).round() * scale).max(4.0) as i32) as f32;
     pad as f32 + width_display / (2.0 * scale.abs().max(1e-4))
 }
 
@@ -217,23 +219,38 @@ pub(super) fn shape_hit(shape: &Shape, at: (i32, i32), pad: i32, scale: f32) -> 
             let hit_w = natural_w.max(40.0 * ui / scale_abs);
             let hit_h = natural_h.max(24.0 * ui / scale_abs);
             let p = pad as f32;
-            at.0 as f32 >= pos.0 as f32 - p
-                && at.0 as f32 <= pos.0 as f32 + hit_w + p
-                && at.1 as f32 >= pos.1 as f32 - p
-                && at.1 as f32 <= pos.1 as f32 + hit_h + p
+            // 最小命中框以真实文字为中心向四周扩，不能只往右/下扩：
+            // 原来短文字左边和上边几乎没有额外命中区，从左侧抓很难点中
+            let hit_left = pos.0 as f32 + natural_w / 2.0 - hit_w / 2.0;
+            let hit_top = pos.1 as f32 + natural_h / 2.0 - hit_h / 2.0;
+            at.0 as f32 >= hit_left - p
+                && at.0 as f32 <= hit_left + hit_w + p
+                && at.1 as f32 >= hit_top - p
+                && at.1 as f32 <= hit_top + hit_h + p
         }
         Shape::Numbered { at: center, .. } => {
             let dx = (at.0 - center.0) as f32;
             let dy = (at.1 - center.1) as f32;
             // 画序号时半径有 7 显示像素的下限；缩放很小时图片坐标半径会远大于 12
-            let radius = 11.0_f32.max(7.0 / scale.abs().max(1e-4));
+            let radius = super::numbered_radius(scale);
             (dx * dx + dy * dy).sqrt() <= radius + pad as f32
         }
         _ => {
             // 只有真正按包围盒命中的形状才量 bounds；文字/线条等在上面的分支已精确判定，
             // 不用每帧再为它们做文字测量、包围盒计算
             let (left, top, right, bottom) = shape_bounds(shape);
-            at.0 >= left - pad && at.0 <= right + pad && at.1 >= top - pad && at.1 <= bottom + pad
+            // 矩形/正方形/椭圆是描边图形：粗线在高倍缩放下半宽能到图片坐标 3px，
+            // 只按 6 显示像素留白会点不中描边外半圈，命中框必须加上实际半线宽
+            let tolerance = match shape {
+                Shape::Rect { stroke, .. }
+                | Shape::Square { stroke, .. }
+                | Shape::Ellipse { stroke, .. } => stroke_hit_tolerance(pad, *stroke, scale),
+                _ => pad as f32,
+            };
+            at.0 as f32 >= left as f32 - tolerance
+                && at.0 as f32 <= right as f32 + tolerance
+                && at.1 as f32 >= top as f32 - tolerance
+                && at.1 as f32 <= bottom as f32 + tolerance
         }
     }
 }
@@ -314,47 +331,56 @@ pub(super) fn translate_shape(shape: &Shape, dx: i32, dy: i32) -> Shape {
 /// 顺时针转 90° 后的形状（坐标仍是图片坐标）：和底图用同一个映射。
 /// `width`/`height` 是旋转前的底图宽高（旋转后宽高互换），文字块要用它们重新摆位。
 pub(super) fn rotate_shape(shape: &Shape, width: i32, height: i32) -> Shape {
-    let map = |point: (i32, i32)| (height - 1 - point.1, point.0);
+    // 像素坐标用 (h-1-y, x)；闭合区域（矩形/椭圆/马赛克/聚光灯）的右下角是
+    // 排他边界，必须用 (h-y, x) 才能让旋转后的包围盒刚好是原区域的 90° 旋转。
+    // 以前所有图形都用像素映射，矩形/椭圆整体会向左偏 1px，贴边时右边还被裁掉 1px。
+    let pixel_map = |point: (i32, i32)| {
+        (
+            (height - 1 - point.1).clamp(0, (height - 1).max(0)),
+            point.0.clamp(0, (width - 1).max(0)),
+        )
+    };
+    let edge_map = |point: (i32, i32)| (height - point.1, point.0);
     match shape {
         Shape::Arrow { a, b, stroke } => Shape::Arrow {
-            a: map(*a),
-            b: map(*b),
+            a: pixel_map(*a),
+            b: pixel_map(*b),
             stroke: *stroke,
         },
         Shape::Rect { a, b, stroke } => Shape::Rect {
-            a: map(*a),
-            b: map(*b),
+            a: edge_map(*a),
+            b: edge_map(*b),
             stroke: *stroke,
         },
         Shape::Square { a, b, stroke } => Shape::Square {
-            a: map(*a),
-            b: map(*b),
+            a: edge_map(*a),
+            b: edge_map(*b),
             stroke: *stroke,
         },
         Shape::Ellipse { a, b, stroke } => Shape::Ellipse {
-            a: map(*a),
-            b: map(*b),
+            a: edge_map(*a),
+            b: edge_map(*b),
             stroke: *stroke,
         },
         Shape::Line { a, b, stroke } => Shape::Line {
-            a: map(*a),
-            b: map(*b),
+            a: pixel_map(*a),
+            b: pixel_map(*b),
             stroke: *stroke,
         },
         Shape::Marker { points, stroke } => Shape::Marker {
-            points: points.iter().map(|point| map(*point)).collect(),
+            points: points.iter().map(|point| pixel_map(*point)).collect(),
             stroke: *stroke,
         },
         Shape::Spotlight { a, b } => Shape::Spotlight {
-            a: map(*a),
-            b: map(*b),
+            a: edge_map(*a),
+            b: edge_map(*b),
         },
         Shape::Numbered { at, n } => Shape::Numbered {
-            at: map(*at),
+            at: pixel_map(*at),
             n: *n,
         },
         Shape::Pen { points, stroke } => Shape::Pen {
-            points: points.iter().map(|point| map(*point)).collect(),
+            points: points.iter().map(|point| pixel_map(*point)).collect(),
             stroke: *stroke,
         },
         Shape::Text { at, text } => {
@@ -372,8 +398,8 @@ pub(super) fn rotate_shape(shape: &Shape, width: i32, height: i32) -> Shape {
             }
         }
         Shape::Mosaic { a, b, stroke } => Shape::Mosaic {
-            a: map(*a),
-            b: map(*b),
+            a: edge_map(*a),
+            b: edge_map(*b),
             stroke: *stroke,
         },
     }
@@ -393,9 +419,7 @@ pub(super) fn clamp_shape_delta(
     // 夹取按实际可见半径算，别把它夹得贴边裁掉半个圆
     let (left, top, right, bottom) = match shape {
         Shape::Numbered { at, .. } => {
-            let r = 11.0_f32
-                .max(7.0 / scale.abs().max(1e-4))
-                .ceil() as i32;
+            let r = super::numbered_radius(scale).ceil() as i32;
             (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
         }
         _ => shape_bounds(shape),
@@ -855,6 +879,10 @@ mod hit_tests {
         let marker = Shape::Marker { points: vec![(10, 10), (10, 90)], stroke: 2 };
         assert!(shape_hit(&marker, (25, 50), 6, 1.0), "粗高亮笔要按笔宽放宽");
         assert!(!shape_hit(&marker, (60, 50), 6, 1.0));
+        // 150% 时粗高亮笔画出来是 40 显示像素（半宽 13.33 图片像素），
+        // 点 (23,47) 到端点 (10,50) 距离≈13.34 已在笔迹外；旧容差用未截断的 40.5 会误判命中
+        let thick = Shape::Marker { points: vec![(10, 50), (10, 90)], stroke: 2 };
+        assert!(!shape_hit(&thick, (23, 47), 0, 1.5));
     }
 
     #[test]
@@ -862,11 +890,20 @@ mod hit_tests {
         let rect = Shape::Rect { a: (10, 10), b: (60, 50), stroke: 0 };
         assert!(shape_hit(&rect, (30, 30), 6, 1.0));
         assert!(!shape_hit(&rect, (100, 30), 6, 1.0));
+        // 300% 下粗描边画出来 18 显示像素宽（图片半宽 3px）：点在描边外半圈也要能选中，
+        // 旧逻辑只按 6 显示像素留白（图片 2px），(30,7) 会落空
+        let thick = Shape::Rect { a: (10, 10), b: (60, 50), stroke: 2 };
+        assert!(shape_hit(&thick, (30, 7), 2, 3.0));
+        assert!(!shape_hit(&thick, (30, 4), 2, 3.0));
         let mosaic = Shape::Mosaic { a: (0, 0), b: (20, 20), stroke: 0 };
         assert!(shape_hit(&mosaic, (10, 10), 6, 1.0));
         let numbered = Shape::Numbered { at: (50, 50), n: 1 };
         assert!(shape_hit(&numbered, (55, 55), 6, 1.0));
         assert!(!shape_hit(&numbered, (70, 50), 6, 1.0));
+        // 70% 时红圈按 round(11×0.7)=8 显示像素画，图片半径 8/0.7≈11.43；
+        // 旧写法固定 11 图片像素，会把圆周内 (61,51)（距离≈11.05）漏掉
+        assert!(shape_hit(&numbered, (61, 51), 0, 0.7));
+        assert!(!shape_hit(&numbered, (62, 52), 0, 0.7));
     }
 
     #[test]
@@ -1013,7 +1050,9 @@ mod hit_tests {
     fn rotate_shape_maps_every_kind() {
         let (w, h) = (100, 100);
         let rect = rotate_shape(&Shape::Rect { a: (1, 2), b: (30, 40), stroke: 1 }, w, h);
-        assert_eq!(shape_bounds(&rect), (59, 1, 97, 30));
+        // 旧范围 x1..29 / y2..39 占用的像素转到新图 x60..97 / y1..29，
+        // 排他边界是 (60,1)-(98,30)；不能像像素映射那样整体左偏成 59..97
+        assert_eq!(shape_bounds(&rect), (60, 1, 98, 30));
         let line = rotate_shape(&Shape::Line { a: (10, 20), b: (30, 40), stroke: 0 }, w, h);
         assert!(matches!(line, Shape::Line { a: (79, 10), b: (59, 30), .. }));
         let pen = rotate_shape(
@@ -1034,7 +1073,7 @@ mod hit_tests {
         let numbered = rotate_shape(&Shape::Numbered { at: (10, 90), n: 2 }, w, h);
         assert!(matches!(numbered, Shape::Numbered { at: (9, 10), n: 2 }));
         let spotlight = rotate_shape(&Shape::Spotlight { a: (0, 0), b: (10, 20) }, w, h);
-        assert_eq!(shape_bounds(&spotlight), (79, 0, 99, 10));
+        assert_eq!(shape_bounds(&spotlight), (80, 0, 100, 10));
     }
 
     #[test]
@@ -1050,6 +1089,19 @@ mod hit_tests {
         assert!(left >= 0 && top >= 0, "旋转后文字左上不能为负");
         assert!(right <= 200, "旋转后文字不能超出新图宽度: {right}");
         assert!(bottom <= 400, "旋转后文字不能超出新图高度: {bottom}");
+    }
+
+    #[test]
+    fn rotate_closed_shapes_keeps_edge_extent() {
+        // 整图矩形 (0,0)-(40,30) 旋转后必须正好覆盖新的 30×40 整图，不能被裁掉 1px
+        let full = rotate_shape(&Shape::Rect { a: (0, 0), b: (40, 30), stroke: 1 }, 40, 30);
+        assert_eq!(shape_bounds(&full), (0, 0, 30, 40));
+        // 原图右下角贴边的矩形：旋转后应贴新图右下角，left/top 不能变成 -1
+        let edge = rotate_shape(&Shape::Rect { a: (10, 10), b: (40, 30), stroke: 1 }, 40, 30);
+        assert_eq!(shape_bounds(&edge), (0, 10, 20, 40));
+        // 聚光灯同样是闭合区域
+        let spot = rotate_shape(&Shape::Spotlight { a: (10, 10), b: (40, 30) }, 40, 30);
+        assert_eq!(shape_bounds(&spot), (0, 10, 20, 40));
     }
 }
 

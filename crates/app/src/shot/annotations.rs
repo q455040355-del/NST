@@ -21,12 +21,12 @@ pub(super) fn draw_arrow(dc: HDC, a: (i32, i32), b: (i32, i32), width: i32, scal
         let spread = 0.42;
         let p1 = (b.0, b.1);
         let p2 = (
-            (b.0 as f32 - ux * head + uy * head * spread) as i32,
-            (b.1 as f32 - uy * head - ux * head * spread) as i32,
+            (b.0 as f32 - ux * head + uy * head * spread).round() as i32,
+            (b.1 as f32 - uy * head - ux * head * spread).round() as i32,
         );
         let p3 = (
-            (b.0 as f32 - ux * head - uy * head * spread) as i32,
-            (b.1 as f32 - uy * head + ux * head * spread) as i32,
+            (b.0 as f32 - ux * head - uy * head * spread).round() as i32,
+            (b.1 as f32 - uy * head + ux * head * spread).round() as i32,
         );
         let brush = CreateSolidBrush(ANNOT);
         let old_brush = SelectObject(dc, brush as HGDIOBJ);
@@ -112,7 +112,7 @@ pub(super) fn draw_line(dc: HDC, a: (i32, i32), b: (i32, i32), width: i32, scale
 
 pub(super) fn draw_numbered(dc: HDC, at: (i32, i32), n: i32, scale: f32) {
     let (x, y) = scaled(at, scale);
-    let r = (11.0 * scale).round().max(7.0) as i32;
+    let r = super::numbered_display_radius(scale) as i32;
     unsafe {
         let brush = CreateSolidBrush(NUMBER_RED);
         let pen = CreatePen(0, 1, NUMBER_RED);
@@ -354,8 +354,9 @@ pub(super) unsafe fn draw_spotlight(dc: HDC, a: (i32, i32), b: (i32, i32), scale
     let (bx, by) = scaled(b, scale);
     let (left, right) = (ax.min(bx), ax.max(bx));
     let (top, bottom) = (ay.min(by), ay.max(by));
-    let width = (editor.base.width as f32 * scale) as i32;
-    let height = (editor.base.height as f32 * scale) as i32;
+    // 和图片实际绘制尺寸一样用 round：截断时非整数缩放下右/下会漏 1px 没压暗
+    let width = (editor.base.width as f32 * scale).round() as i32;
+    let height = (editor.base.height as f32 * scale).round() as i32;
     if width <= 0 || height <= 0 {
         return;
     }
@@ -390,16 +391,28 @@ pub(super) unsafe fn draw_spotlight(dc: HDC, a: (i32, i32), b: (i32, i32), scale
             dc, x, y, w, h, black_dc, 0, 0, 1, 1, blend,
         );
     };
-    dim(0, 0, width, top.clamp(0, height));
-    dim(0, bottom.clamp(0, height), width, (height - bottom).max(0));
-    dim(0, top.clamp(0, height), left.clamp(0, width), (bottom - top).clamp(0, height));
-    dim(right.clamp(0, width), top.clamp(0, height), (width - right).max(0), (bottom - top).clamp(0, height));
+    // 先把亮区夹到画布内再铺四周暗区：聚光灯框越出图片（旋转后的边界图形）时，
+    // 旧写法用未夹的 bottom-top 给左右暗区，会在亮区下方多压暗一截
+    let lit_left = left.clamp(0, width);
+    let lit_right = right.clamp(0, width);
+    let lit_top = top.clamp(0, height);
+    let lit_bottom = bottom.clamp(0, height);
+    dim(0, 0, width, lit_top);
+    dim(0, lit_bottom, width, height - lit_bottom);
+    dim(0, lit_top, lit_left, lit_bottom - lit_top);
+    dim(lit_right, lit_top, width - lit_right, lit_bottom - lit_top);
 
     DeleteObject(black_bmp as *mut _);
     DeleteDC(black_dc);
 }
 
-pub(super) fn draw_drag_frame(dc: HDC, a: (i32, i32), b: (i32, i32), scale: f32) {
+pub(super) fn draw_drag_frame(
+    dc: HDC,
+    a: (i32, i32),
+    b: (i32, i32),
+    scale: f32,
+    bounds: (i32, i32),
+) {
     // 尺寸标签显示图片坐标（真实像素），框本身按显示缩放画
     let (left_px, top_px) = (a.0.min(b.0), a.1.min(b.1));
     let (right_px, bottom_px) = (a.0.max(b.0), a.1.max(b.1));
@@ -447,12 +460,15 @@ pub(super) fn draw_drag_frame(dc: HDC, a: (i32, i32), b: (i32, i32), scale: f32)
         let pad = (6.0 * scale).round().max(4.0) as i32;
         let label_h = (measure.bottom - measure.top).max(12) + pad / 2;
         let label_w = (measure.right - measure.left) + pad * 2 + (2.0 * scale) as i32;
-        let chip_left = left;
+        // 标签夹进图片范围：选区贴右/下边缘时原来会画到图片可视区外，被窗口区域裁掉
+        let chip_left = left.min((bounds.0 - label_w).max(0)).max(0);
         let chip_top = if top - label_h - 3 >= 0 {
             top - label_h - 3
         } else {
             top + 3
-        };
+        }
+        .min((bounds.1 - label_h).max(0))
+        .max(0);
         let brush = CreateSolidBrush(0x0022_1F1E); // 深灰
         let old_brush = SelectObject(dc, brush as HGDIOBJ);
         let chip = RECT {
